@@ -14,6 +14,8 @@ data_dir = "data"
 voices_dir = "voices"
 max_upload_mb = 50
 keep_days = 30                # fertige MP3s nach so vielen Tagen löschen
+enable_tts = true             # false = nur transkribieren, etwa auf einem Rechner ohne Drama 3
+enable_stt = true             # false = nur vorlesen
 
 # API (/v1/audio/speech)
 api_token = ""                # Bearer-Token für Zugriffe aus dem Netz, leer = ohne Token nur von localhost
@@ -33,6 +35,10 @@ backend_args = ""             # weitere Flags für sgl-omni serve
 # Whisper
 stt_python = "/pfad/zu/envs/whisper/bin/python"   # `which python` in der aktivierten Whisper-Umgebung
 stt_models_dir = "/pfad/zu/whisper/models"            # der models/-Ordner neben der bisherigen webui.py
+stt_model = "large-v3"        # vorausgewähltes Modell aus models/faster-whisper/
+stt_max_upload_mb = 4096      # größte Aufnahme in MB, Dokumente begrenzt max_upload_mb
+stt_min_free_gib = 10.0       # weniger VRAM frei: ein unbenutztes TTS-Backend wird entladen, 0 = nie
+stt_keep_source = false       # true = Aufnahme nach dem Transkribieren behalten
 
 # Grafikspeicher, ausgelegt auf 96 GB VRAM
 engine_mem = 0.75             # Anteil des VRAM für die Engine

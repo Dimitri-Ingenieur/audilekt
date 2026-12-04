@@ -53,7 +53,7 @@ audilekt/
 ├── config.example.toml Vorlage für die Einstellungen
 ├── config.toml         eigene Einstellungen (nicht im Repository)
 ├── requirements.txt    Python-Pakete
-├── tests/              Rauchtest der API mit Fake-Backend
+├── tests/              Rauchtests mit Fake-Backend und Fake-Whisper
 ├── drama-3/            Modell von Hugging Face (nicht im Repository)
 ├── voices/             Referenzclips (nicht im Repository)
 └── data/               Aufträge und MP3s (nicht im Repository)
@@ -111,7 +111,7 @@ Jeder Abschnitt wird wie bei Aufträgen auf Stille und falsche Länge geprüft u
 - `X-Audilekt-Draws`: Summe der Versuche
 - `X-Audilekt-Warning`: nur wenn ein Abschnitt keinen sauberen Take hatte, etwa `zu lang` oder `still, zu kurz`
 
-Fehler kommen als `{"error": "…"}`: 400 bei einer ungültigen Anfrage oder wenn das Modell sie ablehnt, 403 ohne Berechtigung, 409 ohne Stimme in `voices/`, 503 wenn das Modell nicht startet, nicht antwortet oder der VRAM nach `api_gpu_wait_sec` noch belegt ist.
+Fehler kommen als `{"error": "…"}`: 400 bei einer ungültigen Anfrage oder wenn das Modell sie ablehnt, 403 ohne Berechtigung, 409 ohne Stimme in `voices/`, 413 bei mehr als `max_upload_mb`, 503 wenn das Modell nicht startet, nicht antwortet oder nach `api_gpu_wait_sec` noch nicht starten darf (VRAM belegt oder eine Transkription läuft).
 
 Ein Satz mit einer Stimme aus `voices/`, die Header landen auf dem Bildschirm:
 
@@ -140,9 +140,10 @@ Hinweise für Clients:
 
 - Die erste Anfrage nach Leerlauf lädt das Modell und blockiert so lange, das dauert einige Minuten. Den Client-Timeout mindestens auf `start_timeout_sec` setzen (1200 s).
 - Parallele Anfragen deutlich unter `http_threads` (32) halten, jede laufende Anfrage belegt einen Thread des Webservers.
+- Während einer Transkription startet das Modell nicht, Whisper hat seinen Platz im VRAM schon bemessen. Ist es bereits geladen, laufen API-Anfragen weiter.
 - Derselbe Request funktioniert auch direkt gegen `sgl-omni serve`, dort aber ohne Qualitätskontrolle, Stimmenordner und Lebenszyklus. Stimmen gibt es dort also nur als `references`, und `sample_rate` kennt SGLang-Omni 0.2.0 nicht.
 
-`tests/api_smoke.sh` prüft die API ohne GPU gegen ein Fake-Backend, auf den Ports 8091, 8092 und 8011.
+`tests/api_smoke.sh` prüft die API ohne GPU gegen ein Fake-Backend, auf den Ports 8091, 8092 und 8011. `tests/stt_smoke.sh` prüft die Transkription und ihr Zusammenspiel mit der API gegen ein Fake-Whisper, auf den Ports 8093, 8094, 8013 und 8014.
 
 ## Konfiguration
 

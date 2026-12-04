@@ -593,17 +593,22 @@ class Backend:
             return self._fresh()
 
     def _wait_for_gpu(self, ctx, timeout=None):
-        """Wartet auf freien VRAM, Aufträge unbegrenzt, API-Anfragen höchstens timeout Sekunden.
+        """Wartet, bis das Backend starten darf: genug VRAM frei und keine Transkription im Gang. Whisper hat
+        seine Batchgröße am freien VRAM bemessen, ein startendes Backend nähme ihm den Platz. Aufträge warten
+        unbegrenzt (sie laufen ohnehin nie neben einer Transkription), API-Anfragen höchstens timeout Sekunden.
         Startet inzwischen eine andere Anfrage das Backend, ist das Warten vorbei."""
         deadline = None if timeout is None else time.time() + timeout
         while not self._running():
             info = gpu_info(0)
-            if info is None or info["free_gib"] >= MIN_FREE_GIB:
+            if STT_ACTIVE.is_set():
+                reason = "eine Transkription läuft"
+            elif info is None or info["free_gib"] >= MIN_FREE_GIB:
                 return
-            shortage = f"{info['free_gib']:.0f} GB frei, {MIN_FREE_GIB:.0f} GB nötig"
+            else:
+                reason = f"{info['free_gib']:.0f} GB frei, {MIN_FREE_GIB:.0f} GB nötig"
             if deadline is not None and time.time() >= deadline:
-                raise BackendError(f"Der Grafikspeicher wurde in {timeout} s nicht frei: {shortage}.")
-            ctx.set("waiting_gpu", shortage)
+                raise BackendError(f"Das Sprachmodell konnte in {timeout} s nicht starten: {reason}.")
+            ctx.set("waiting_gpu", reason)
             if ctx.stop.wait(15 if deadline is None else min(15, max(0.0, deadline - time.time()))):
                 raise Cancelled
 
@@ -896,6 +901,7 @@ def prepare_progress(job, chunks):
 
 # ---------------------------------------------------------------- Transkription (Whisper)
 _stt_proc = None             # laufender Worker-Prozess, für Abbruch und Beenden
+STT_ACTIVE = threading.Event()   # gesetzt, solange ein Transkriptions-Auftrag läuft
 
 
 def list_stt_models():
@@ -968,16 +974,26 @@ def stop_stt_worker(grace=10):
 
 
 def free_gpu_for_stt(job):
-    """Ein selbst gestartetes TTS-Backend bleibt für den nächsten Vorlese-Auftrag geladen, solange Whisper
-    daneben Platz hat (der Worker bemisst seine Batchgröße am freien VRAM). Ist zu wenig frei, wird das
-    unbenutzte Backend beendet; der nächste Vorlese-Auftrag startet es wieder."""
-    if STT_MIN_FREE_GIB <= 0 or backend.busy or not backend._running():
+    """Vor dem Whisper-Start. Lädt das Sprachmodell gerade (etwa für eine API-Anfrage), wird das abgewartet,
+    sonst bemisst Whisper seine Batchgröße an VRAM, den das Backend gleich belegt. Ein geladenes TTS-Backend
+    bleibt für den nächsten Vorlese-Auftrag stehen, solange Whisper daneben Platz hat. Ist zu wenig frei,
+    wird es beendet, außer eine API-Anfrage arbeitet gerade damit; der nächste Vorlese-Auftrag startet es
+    wieder."""
+    if backend.starting:
+        job.set("preparing", "Wartet, bis das Sprachmodell geladen ist.")
+        while backend.starting:
+            if job.stop.wait(3):
+                raise Cancelled
+    if STT_MIN_FREE_GIB <= 0:
         return
-    info = gpu_info(0)
-    if info is None or info["free_gib"] >= STT_MIN_FREE_GIB:
-        return
-    job.set("preparing", "Das Sprachmodell wird entladen, damit Whisper Platz hat.")
-    backend.stop()
+    with backend.lock:  # Prüfung und Stopp atomar, wie bei /api/backend/stop
+        if backend.busy or not backend._running():
+            return
+        info = gpu_info(0)
+        if info is None or info["free_gib"] >= STT_MIN_FREE_GIB:
+            return
+        job.set("preparing", "Das Sprachmodell wird entladen, damit Whisper Platz hat.")
+        backend.stop()
 
 
 def _read_stt_output(job, proc, result):
@@ -1006,6 +1022,7 @@ def run_stt_job(job):
     job.percent, job.stats = 0, {}
     job.set("preparing")
     proc = reader = None
+    STT_ACTIVE.set()             # ab hier startet das TTS-Backend nicht mehr, siehe Backend._wait_for_gpu
     try:
         problem = stt_problem()
         if problem:
@@ -1058,6 +1075,7 @@ def run_stt_job(job):
         if reader is not None:
             reader.join(5)
         _stt_proc = None
+        STT_ACTIVE.clear()
         for leftover in job.dir.glob("*.16k.wav*"):
             leftover.unlink(missing_ok=True)
         if job.deleted:
@@ -1312,8 +1330,11 @@ def join_wavs(folder, chunks):
 
 # ---------------------------------------------------------------- Web
 app = Flask(__name__, template_folder=str(BASE / "templates"))
-# Obergrenze der ganzen App. Dokumente prüft create_job() selbst gegen max_upload_mb.
-app.config["MAX_CONTENT_LENGTH"] = max(MAX_UPLOAD_MB, STT_MAX_UPLOAD_MB if ENABLE_STT else 0) * 1024 * 1024
+# Obergrenze je Anfrage: max_upload_mb für Dokumente, Text und die API, die sonst bis zu 4 GB JSON in den
+# Speicher läse. Nur Aufnahmen dürfen größer sein, das erlaubt create_stt_job() für sich. waitress braucht
+# die größere Grenze, siehe main().
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+MAX_BODY_BYTES = max(MAX_UPLOAD_MB, STT_MAX_UPLOAD_MB if ENABLE_STT else 0) * 1024 * 1024
 app.config["MAX_FORM_MEMORY_SIZE"] = MAX_UPLOAD_MB * 1024 * 1024   # eingegebener Text, Flask erlaubt sonst 500 kB
 app.config["TEMPLATES_AUTO_RELOAD"] = True               # Änderungen am Template ohne Neustart
 
@@ -1426,6 +1447,7 @@ def create_stt_job():
     problem = stt_problem()
     if problem:
         return _problem(f"Transkription ist hier nicht eingerichtet: {problem}.", 503)
+    request.max_content_length = STT_MAX_UPLOAD_MB * 1024 * 1024  # nur hier über max_upload_mb hinaus
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         return _problem("Es kam keine Datei an.", 400)
@@ -1634,9 +1656,8 @@ def main():
     except ImportError:
         app.run(HOST, PORT, threaded=True)
         return
-    # waitress nimmt sonst höchstens 1 GiB je Request an.
-    serve(app, host=HOST, port=PORT, threads=HTTP_THREADS,
-          max_request_body_size=app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024)
+    # waitress nimmt sonst höchstens 1 GiB je Request an. Die engere Grenze je Endpunkt setzt Flask durch.
+    serve(app, host=HOST, port=PORT, threads=HTTP_THREADS, max_request_body_size=MAX_BODY_BYTES + 1024 * 1024)
 
 
 if __name__ == "__main__":
