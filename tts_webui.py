@@ -2,13 +2,17 @@
 """
 tts_webui.py: Text eingeben oder DOCX/TXT hochladen, MP3 bekommen. Start in der Conda-Umgebung: python tts_webui.py
 Startet Fish Audio Drama 3 (SGLang-Omni) bei Bedarf selbst, Merge und Encoding über ffmpeg.
+Dazu eine synchrone Speech-API im Dialekt von SGLang-Omni: POST /v1/audio/speech macht aus einem Satz ein WAV.
 
 Einstellungen stehen in config.toml, jede lässt sich per TTS_*-Umgebungsvariable überschreiben.
 """
 from __future__ import annotations
 
 import atexit
+import base64
 import http.client
+import io
+import ipaddress
 import json
 import math
 import os
@@ -22,6 +26,7 @@ import site
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -75,6 +80,12 @@ VOICES = BASE / _env("TTS_VOICES_DIR", "voices")
 MAX_UPLOAD_MB = _env("TTS_MAX_UPLOAD_MB", 50, int)
 KEEP_DAYS = _env("TTS_KEEP_DAYS", 30, int)
 
+API_TOKEN = _env("TTS_API_TOKEN", "")                    # Bearer-Token für Zugriffe aus dem Netz
+TRUST_LOCALHOST = _env("TTS_TRUST_LOCALHOST", 1, int)    # Anfragen von localhost gelten als berechtigt
+API_MAX_CHARS = _env("TTS_API_MAX_CHARS", 3000, int)     # längster Text pro API-Anfrage
+API_GPU_WAIT_SEC = _env("TTS_API_GPU_WAIT_SEC", 120, int) # so lange auf freien VRAM warten, dann 503
+HTTP_THREADS = _env("TTS_HTTP_THREADS", 32, int)         # jede laufende API-Anfrage belegt einen Thread
+
 BACKEND_URL = _env("TTS_BACKEND_URL", "http://127.0.0.1:8010").rstrip("/")
 AUTOSTART = _env("TTS_AUTOSTART", 1, int)                # Backend bei Bedarf selbst starten
 MODEL_PATH = _env("TTS_MODEL", "./drama-3")              # lokaler Ordner oder Hugging-Face-Repo-ID
@@ -118,6 +129,7 @@ for _key in sorted(_CONFIG.keys() - _KNOWN_KEYS):
 SAMPLE_RATE = 44100
 FRAMES_PER_SEC = 21.5        # Codec-Frames je Sekunde, Einheit von max_new_tokens
 MAX_FRAMES = 2048
+MAX_REFERENCE_BYTES = 10 * 1024 * 1024   # Inline-Stimmprobe dekodiert, wie MAX_REFERENCE_AUDIO_BYTES in SGLang-Omni
 JOBS_DIR = DATA / "jobs"
 BACKEND_LOG = DATA / "backend.log"
 ACTIVE = {"queued", "preparing", "waiting_gpu", "starting", "running", "encoding"}
@@ -125,6 +137,10 @@ ACTIVE = {"queued", "preparing", "waiting_gpu", "starting", "running", "encoding
 
 class BackendError(RuntimeError):
     pass
+
+
+class BackendRejected(BackendError):
+    """Das Backend lehnt die Anfrage ab (HTTP 4xx), etwa wegen einer zu langen Stimmprobe."""
 
 
 class Cancelled(Exception):
@@ -338,8 +354,19 @@ def parse_document(path):
                              "Speichere sie in Word neu als .docx und lade sie erneut hoch.") from exc
     else:
         paragraphs = txt_paragraphs(path)
+    return clean_chunks(paragraphs)
+
+
+def clean_chunks(paragraphs):
+    """Absätze bereinigen, leere verwerfen, in Abschnitte teilen. Für Dokumente und die API."""
     cleaned = [(c, kind) for text, kind in paragraphs if re.search(r"\w", c := clean(text))]
     return make_chunks(cleaned)
+
+
+def text_chunks(text):
+    """Text einer API-Anfrage: Absätze an Leerzeilen trennen, dann wie Dokumenttext."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return clean_chunks((block, "p") for block in re.split(r"\n[ \t]*\n+", text))
 
 
 def text_name(text, limit=60):
@@ -448,9 +475,12 @@ def backend_answers():
     if not port_open():
         return False
     try:
-        return len(speech_request({"input": "Ready.", "max_new_tokens": 60}, 300)) > 1000
+        answered = len(speech_request({"input": "Ready.", "max_new_tokens": 60}, 300)) > 1000
     except _NET_ERRORS:
         return False
+    if answered:
+        backend.answered = time.time()
+    return answered
 
 
 _gpu_cache = (0.0, None)
@@ -502,9 +532,11 @@ def backend_environment():
 class Backend:
     def __init__(self):
         self.lock = threading.RLock()
+        self.probe_lock = threading.Lock()
         self.proc = None
         self.busy = 0
         self.last_used = time.time()
+        self.answered = 0.0          # letzte erfolgreiche Antwort, Probe oder Synthese
         self.starting = False
 
     def state(self):
@@ -524,17 +556,39 @@ class Backend:
     def _running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def _wait_for_gpu(self, job):
-        while True:
+    def _fresh(self):
+        """Port offen und vor höchstens 60 s eine Antwort: spart die Probe, etwa bei 1000 Sätzen über die API."""
+        return time.time() - self.answered <= 60 and port_open()
+
+    def _answers(self):
+        """Antwortet das Backend? Probt nur, wenn die letzte Antwort nicht frisch ist. Probt schon eine andere
+        Anfrage, zählt deren Ergebnis, damit parallele Anfragen nicht je eine eigene Probe schicken."""
+        if self.probe_lock.acquire(blocking=False):
+            try:
+                return self._fresh() or backend_answers()
+            finally:
+                self.probe_lock.release()
+        with self.probe_lock:
+            return self._fresh()
+
+    def _wait_for_gpu(self, ctx, timeout=None):
+        """Wartet auf freien VRAM, Aufträge unbegrenzt, API-Anfragen höchstens timeout Sekunden.
+        Startet inzwischen eine andere Anfrage das Backend, ist das Warten vorbei."""
+        deadline = None if timeout is None else time.time() + timeout
+        while not self._running():
             info = gpu_info(0)
             if info is None or info["free_gib"] >= MIN_FREE_GIB:
                 return
-            job.set("waiting_gpu", f"{info['free_gib']:.0f} GB frei, {MIN_FREE_GIB:.0f} GB nötig")
-            if job.stop.wait(15):
+            shortage = f"{info['free_gib']:.0f} GB frei, {MIN_FREE_GIB:.0f} GB nötig"
+            if deadline is not None and time.time() >= deadline:
+                raise BackendError(f"Der Grafikspeicher wurde in {timeout} s nicht frei: {shortage}.")
+            ctx.set("waiting_gpu", shortage)
+            if ctx.stop.wait(15 if deadline is None else min(15, max(0.0, deadline - time.time()))):
                 raise Cancelled
 
-    def ensure_ready(self, job):
-        if backend_answers():
+    def ensure_ready(self, ctx, gpu_wait=None):
+        """ctx: Job oder ApiContext (stop, set). gpu_wait: höchstens so lange auf VRAM warten, None = unbegrenzt."""
+        if self._answers():
             return
         if not AUTOSTART:
             raise BackendError(f"Das Sprachmodell antwortet nicht unter {BACKEND_URL}. "
@@ -543,12 +597,13 @@ class Backend:
             raise BackendError(f"Modell nicht gefunden: {MODEL_PATH}. "
                                "Lade es mit: hf download fishaudio/drama-3 --local-dir ./drama-3")
         if not self._running():
-            self._wait_for_gpu(job)
-        job.set("starting")
+            self._wait_for_gpu(ctx, gpu_wait)
+        ctx.set("starting")
         self.starting = True
         try:
             with self.lock:
                 if not self._running():
+                    self.answered = 0.0  # Antworten eines abgestürzten Vorgängers zählen nicht
                     try:
                         with BACKEND_LOG.open("ab") as log:
                             self.proc = subprocess.Popen(backend_command(), env=backend_environment(), stdout=log,
@@ -560,14 +615,14 @@ class Backend:
                 proc = self.proc
             deadline = time.time() + START_TIMEOUT_SEC
             while time.time() < deadline:
-                if job.stop.is_set():
+                if ctx.stop.is_set():
                     raise Cancelled
                 if proc.poll() is not None:
                     raise BackendError("Das Sprachmodell konnte nicht starten. Ende von data/backend.log:\n"
                                        + _log_tail())
-                if backend_answers():
+                if self._answers():
                     return
-                job.stop.wait(3)
+                ctx.stop.wait(3)
             raise BackendError(f"Das Sprachmodell war nach {START_TIMEOUT_SEC} s nicht bereit. "
                                "Ende von data/backend.log:\n" + _log_tail())
         finally:
@@ -576,6 +631,7 @@ class Backend:
     def stop(self, grace=30):
         with self.lock:
             proc, self.proc = self.proc, None
+            self.answered = 0.0
             if proc is None:
                 return
             group = proc.pid
@@ -696,40 +752,42 @@ def ensure_default_voice():
     (VOICES / "en0.wav").write_bytes(audio)
 
 
-def call_backend(payload, job):
+def call_backend(payload, ctx):
     delay, last = 2, ""
     for _ in range(5):
-        if job.stop.is_set():
+        if ctx.stop.is_set():
             raise Cancelled
         try:
-            return speech_request(payload, REQUEST_TIMEOUT_SEC)
+            raw = speech_request(payload, REQUEST_TIMEOUT_SEC)
+            backend.answered = time.time()
+            return raw
         except urllib.error.HTTPError as exc:
             body = exc.read()[:400].decode("utf-8", "replace")
             if 400 <= exc.code < 500 and exc.code not in (408, 429):
-                raise BackendError(f"Das Sprachmodell lehnt die Anfrage ab (HTTP {exc.code}): {body}") from exc
+                raise BackendRejected(f"Das Sprachmodell lehnt die Anfrage ab (HTTP {exc.code}): {body}") from exc
             last = f"HTTP {exc.code}: {body}"
         except _NET_ERRORS as exc:
             last = str(exc)
-        job.stop.wait(delay)
+        ctx.stop.wait(delay)
         delay = min(delay * 2, 20)
     raise BackendError(f"Das Sprachmodell antwortet nicht mehr: {last}")
 
 
-def synthesize_chunk(job, index, chunk, voice):
-    if job.stop.is_set():
-        return
-    final = job.dir / "chunks" / f"{index:06d}.wav"
-    with job.lock:
-        job.states[index] = ACTIVE_CHUNK
-    estimate = estimate_seconds(chunk["t"])
-    payload = {"input": chunk["t"], "references": [voice],
-               "max_new_tokens": min(MAX_FRAMES, math.ceil(estimate * 2.5 * FRAMES_PER_SEC) + 40),
-               **SAMPLING}
+def render_chunk(text, references, dest, ctx, sampling=SAMPLING, max_frames=MAX_FRAMES, seed=None):
+    """Einen Abschnitt synthetisieren, prüfen, bei Bedarf neu ziehen und nach dest schreiben.
+    Ohne sauberen Take bleibt der beste, sonst 500 ms Stille. Liefert (angenommen, Grund, Versuche, Sekunden)."""
+    estimate = estimate_seconds(text)
+    payload = {"input": text, "references": references,
+               "max_new_tokens": min(max_frames, math.ceil(estimate * 2.5 * FRAMES_PER_SEC) + 40),
+               **sampling}
     best, best_score, reason = None, math.inf, "unlesbar"
-    accepted = False
+    accepted, draws = False, 0
     for draw in range(MAX_DRAWS):
-        raw = call_backend(payload, job)
-        temp = final.with_name(f"{index:06d}.take{draw}.wav")
+        if seed is not None:
+            payload["seed"] = seed + draw
+        raw = call_backend(payload, ctx)
+        draws += 1
+        temp = dest.with_name(f"{dest.stem}.take{draw}.wav")
         take = normalize_take(raw, temp)
         if take is None:
             reason = "unlesbar"
@@ -737,7 +795,7 @@ def synthesize_chunk(job, index, chunk, voice):
         seconds, mean_db = take
         reason = judge_take(seconds, mean_db, estimate)
         if reason is None:
-            temp.replace(final)
+            temp.replace(dest)
             accepted = True
             break
         if reason != "still":
@@ -746,12 +804,21 @@ def synthesize_chunk(job, index, chunk, voice):
                 best, best_score = temp, score
     if not accepted:
         if best is not None:
-            best.replace(final)
+            best.replace(dest)
         else:
-            write_silence(final, 500)
-    for leftover in final.parent.glob(f"{index:06d}.take*.wav"):
+            write_silence(dest, 500)
+    for leftover in dest.parent.glob(f"{dest.stem}.take*.wav"):
         leftover.unlink(missing_ok=True)
-    seconds = wav_seconds(final)
+    return accepted, reason, draws, wav_seconds(dest)
+
+
+def synthesize_chunk(job, index, chunk, voice):
+    if job.stop.is_set():
+        return
+    final = job.dir / "chunks" / f"{index:06d}.wav"
+    with job.lock:
+        job.states[index] = ACTIVE_CHUNK
+    accepted, reason, _, seconds = render_chunk(chunk["t"], [voice], final, job)
     with job.lock:
         job.done += 1
         job.run_done += 1
@@ -864,9 +931,10 @@ def housekeeping():
     last_expiry = 0.0
     while True:
         time.sleep(5)
-        if IDLE_STOP_SEC > 0 and backend.busy == 0 and backend._running() \
-                and time.time() - backend.last_used > IDLE_STOP_SEC:
-            backend.stop()
+        with backend.lock:  # zwischen Prüfung und Stopp darf keine Anfrage rutschen, wie bei /api/backend/stop
+            if IDLE_STOP_SEC > 0 and backend.busy == 0 and backend._running() \
+                    and time.time() - backend.last_used > IDLE_STOP_SEC:
+                backend.stop()
         if time.time() - last_expiry > 3600:
             last_expiry = time.time()
             expire_jobs()
@@ -885,6 +953,157 @@ def load_jobs():
             QUEUE.put(job)
 
 
+# ---------------------------------------------------------------- API (/v1/audio/speech)
+class ApiContext:
+    """Steht bei API-Anfragen für den Job: dieselbe Schnittstelle (stop, set), aber nichts wird gespeichert."""
+
+    def __init__(self):
+        self.stop = threading.Event()
+        self.status, self.detail = "", ""
+
+    def set(self, status, detail=""):
+        self.status, self.detail = status, detail
+
+
+class ApiError(Exception):
+    """Abgelehnte API-Anfrage, wird mit code beantwortet."""
+
+    def __init__(self, message, code=400):
+        super().__init__(message)
+        self.code = code
+
+
+# Feldnamen und Typen wie CreateSpeechRequest in sglang_omni/serve/protocol.py (SGLang-Omni 0.2.0)
+_FIELD_TYPES = {"input": str, "voice": str, "speaker": str, "response_format": str, "references": list,
+                "stream": bool, "speed": float, "sample_rate": float, "temperature": float, "top_p": float,
+                "top_k": int, "max_new_tokens": int, "seed": int}
+_TYPE_NAMES = {str: "ein Text", list: "eine Liste", bool: "true oder false", float: "eine Zahl",
+               int: "eine ganze Zahl"}
+_REFERENCE_FIELDS = {"data", "media_type", "text"}
+_REFERENCE_PATHS = {"audio_path", "ref_audio", "audio"}   # Pfade und URLs, die das Backend selbst liest oder lädt
+_DATA_URL = re.compile(r"data:(audio/[^;,]+);base64,", re.I)
+
+
+def _typed(value, kind):
+    if kind is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if kind is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, kind)
+
+
+def inline_references(entries):
+    """Prüft Inline-Stimmproben (SpeechReference). Erlaubt ist nur Audio als base64 in data, ein Präfix
+    data:audio/…;base64, wird abgestreift. Ein ausdrücklich gesetzter media_type gilt vor dem Typ aus dem Präfix."""
+    if len(entries) > 3:
+        raise ApiError("Höchstens 3 Stimmproben in references.")
+    checked = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ApiError("Jeder Eintrag in references muss ein Objekt sein.")
+        given = {key for key, value in entry.items() if value is not None}
+        if given & _REFERENCE_PATHS:
+            raise ApiError(f"references: {', '.join(sorted(given & _REFERENCE_PATHS))} ist nicht erlaubt, "
+                           "Stimmproben nur als base64 in data.")
+        if given - _REFERENCE_FIELDS:
+            raise ApiError(f"references: {', '.join(sorted(given - _REFERENCE_FIELDS))} wird nicht unterstützt.")
+        data, media_type, text = entry.get("data"), entry.get("media_type"), entry.get("text")
+        if not all(isinstance(value, (str, type(None))) for value in (data, media_type, text)):
+            raise ApiError("references: data, media_type und text müssen Texte sein.")
+        data = data or ""
+        prefix = _DATA_URL.match(data)
+        if prefix:
+            data = data[prefix.end():]
+        elif ":" in data:  # kommt in base64 nicht vor: eine URL oder eine Data-URL mit anderem Typ
+            raise ApiError("references: data muss Audio als base64 sein, keine URL. "
+                           "Als Data-URL geht nur data:audio/…;base64,")
+        if not data:
+            raise ApiError("references: data fehlt, erwartet wird Audio als base64.")
+        media_type = media_type or (prefix.group(1).lower() if prefix else "audio/wav")
+        if not media_type.startswith("audio/"):
+            raise ApiError("references: media_type muss mit audio/ beginnen.")
+        if not (text or "").strip():
+            raise ApiError("references: text fehlt, erwartet wird der Wortlaut der Stimmprobe.")
+        if len(data.rstrip("=")) * 3 // 4 > MAX_REFERENCE_BYTES:
+            raise ApiError(f"references: Eine Stimmprobe ist größer als {MAX_REFERENCE_BYTES // 2**20} MB.")
+        try:
+            base64.b64decode(data, validate=True)
+        except ValueError:
+            raise ApiError("references: data lässt sich nicht als base64 dekodieren "
+                           "(ohne Zeilenumbrüche, etwa mit base64 -w0).") from None
+        checked.append({"data": data, "media_type": media_type, "text": text})
+    return checked
+
+
+def speech_spec(body):
+    """Prüft eine Anfrage an /v1/audio/speech. null gilt wie im Protokoll als nicht gesetzt, unbekannte Felder
+    wie model werden ignoriert. Berechtigung und Stimme prüft speech() danach."""
+    if not isinstance(body, dict):
+        raise ApiError("Erwartet wird ein JSON-Objekt.")
+    for key, kind in _FIELD_TYPES.items():
+        if body.get(key) is not None and not _typed(body[key], kind):
+            raise ApiError(f"{key} muss {_TYPE_NAMES[kind]} sein.")
+    text = body.get("input")
+    if text is None:
+        raise ApiError("input fehlt.")
+    if len(text) > API_MAX_CHARS:
+        raise ApiError(f"Der Text ist länger als {API_MAX_CHARS} Zeichen.")
+    if body.get("response_format") not in (None, "wav"):
+        raise ApiError("response_format: Es gibt nur wav.")
+    if body.get("stream"):
+        raise ApiError("stream wird nicht unterstützt.")
+    if body.get("speed") not in (None, 1):
+        raise ApiError("speed muss 1 sein.")
+    if body.get("sample_rate") not in (None, SAMPLE_RATE):
+        raise ApiError(f"sample_rate muss {SAMPLE_RATE} sein.")
+    if body.get("max_new_tokens") is not None and body["max_new_tokens"] < 1:
+        raise ApiError("max_new_tokens muss mindestens 1 sein.")
+    for key in ("ref_audio", "ref_text"):
+        if body.get(key) is not None:
+            raise ApiError(f"{key} wird nicht unterstützt, Stimmproben bitte als references mit data (base64).")
+    voice = body.get("voice") or body.get("speaker") or "default"   # speaker: zweiter Name wie im Protokoll
+    references = body.get("references") or []
+    if references and voice != "default":
+        raise ApiError("Entweder voice oder references, nicht beides.")
+    references = inline_references(references)
+    chunks = text_chunks(text)
+    if not chunks:
+        raise ApiError("Im Text steht nichts, was sich vorlesen lässt.")
+    sampling = {key: body[key] for key in ("temperature", "top_p", "top_k") if body.get(key) is not None}
+    return {"chunks": chunks, "voice": voice, "references": references, "sampling": {**SAMPLING, **sampling},
+            "max_frames": min(MAX_FRAMES, body.get("max_new_tokens") or MAX_FRAMES), "seed": body.get("seed")}
+
+
+def voice_reference(name):
+    """Stimme aus voices/ als Referenz fürs Backend, "default" ist die erste wie in der Weboberfläche."""
+    voices = list_voices()
+    if not voices:
+        raise ApiError("Keine Stimme vorhanden. Lege name.wav und name.txt in voices/ ab.", 409)
+    if name == "default":
+        name = voices[0]
+    if name not in voices:
+        raise ApiError(f"Die Stimme {name} gibt es nicht.")
+    try:
+        return load_voice(name)
+    except BackendError as exc:  # inzwischen gelöscht
+        raise ApiError(str(exc)) from exc
+
+
+def join_wavs(folder, chunks):
+    """Die WAVs der Abschnitte mit ihren Pausen aus make_chunks aneinander, nach dem letzten keine Pause."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        for index, chunk in enumerate(chunks):
+            with wave.open(str(folder / f"{index:06d}.wav"), "rb") as part:
+                handle.writeframes(part.readframes(part.getnframes()))
+            if index < len(chunks) - 1:
+                handle.writeframes(b"\0\0" * (SAMPLE_RATE * chunk["g"] // 1000))
+    return out.getvalue()
+
+
 # ---------------------------------------------------------------- Web
 app = Flask(__name__, template_folder=str(BASE / "templates"))
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
@@ -892,8 +1111,22 @@ app.config["MAX_FORM_MEMORY_SIZE"] = MAX_UPLOAD_MB * 1024 * 1024   # eingegebene
 app.config["TEMPLATES_AUTO_RELOAD"] = True               # Änderungen am Template ohne Neustart
 
 
-def _problem(message, code):
-    return jsonify(error=message), code
+def _problem(message, code, **extra):
+    return jsonify(error=message, **extra), code
+
+
+def authorized():
+    """Für Inline-Stimmproben und Backend-Stopp: Anfrage von localhost (trust_localhost) oder passendes Bearer-Token."""
+    if TRUST_LOCALHOST:
+        try:
+            address = ipaddress.ip_address(request.remote_addr or "")
+        except ValueError:
+            address = None
+        if address is not None and (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+            return True
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    return bool(API_TOKEN) and scheme.lower() == "bearer" \
+        and secrets.compare_digest(token.strip().encode(), API_TOKEN.encode())
 
 
 @app.errorhandler(413)
@@ -1003,6 +1236,80 @@ def download(job_id):
                      download_name=job.mp3_name, conditional=True, max_age=0)
 
 
+@app.get("/health")
+def health():
+    """Läuft der Webdienst? Das Modell lädt erst mit der ersten Anfrage."""
+    return jsonify(status="healthy", backend=backend.state())
+
+
+@app.get("/v1/audio/voices")
+def api_voices():
+    return jsonify(voices=list_voices())
+
+
+@app.post("/v1/audio/speech")
+def speech():
+    """Kurzer Text, ein WAV. Felder wie CreateSpeechRequest in SGLang-Omni, Qualitätskontrolle wie bei Aufträgen.
+    Antwortet erst mit dem fertigen WAV, die erste Anfrage nach Leerlauf wartet, bis das Modell geladen ist."""
+    try:
+        spec = speech_spec(request.get_json(force=True, silent=True))
+        if spec["references"] and not authorized():
+            raise ApiError("Inline-Stimmproben nur von localhost oder mit Token (Authorization: Bearer …).", 403)
+        references = spec["references"] or [voice_reference(spec["voice"])]
+    except ApiError as exc:
+        if exc.code == 403:
+            print(f"API: Inline-Stimmprobe von {request.remote_addr} ohne Berechtigung abgelehnt", flush=True)
+        return _problem(str(exc), exc.code)
+    ctx = ApiContext()
+    with tempfile.TemporaryDirectory(dir=DATA, prefix="api-") as temp:
+        folder = Path(temp)
+        backend.acquire()  # vor ensure_ready, sonst kann der Leerlauf-Stopp dazwischenfunken
+        try:
+            backend.ensure_ready(ctx, API_GPU_WAIT_SEC)
+            takes = [render_chunk(chunk["t"], references, folder / f"{index:06d}.wav", ctx,
+                                  spec["sampling"], spec["max_frames"], spec["seed"])
+                     for index, chunk in enumerate(spec["chunks"])]
+        except Cancelled:
+            return _problem(f"{TITLE} wird beendet.", 503)
+        except BackendRejected as exc:
+            print(f"API: {exc}", flush=True)
+            return _problem(str(exc), 400)
+        except BackendError as exc:
+            print(f"API: {exc}", flush=True)
+            return _problem(str(exc), 503)
+        finally:
+            backend.release()
+        audio = join_wavs(folder, spec["chunks"])
+    reasons = []
+    for chunk, (accepted, reason, _, _) in zip(spec["chunks"], takes):
+        if not accepted:
+            reasons.append(reason)
+            print(f"API: kein sauberer Take ({reason}): {chunk['t'][:80]}", flush=True)
+    headers = {"Content-Type": "audio/wav", "X-Audilekt-Chunks": str(len(takes)),
+               "X-Audilekt-Draws": str(sum(draws for _, _, draws, _ in takes))}
+    if reasons:
+        headers["X-Audilekt-Warning"] = ", ".join(dict.fromkeys(reasons))
+    return audio, 200, headers
+
+
+@app.post("/api/backend/stop")
+def stop_backend():
+    """Sprachmodell beenden und den VRAM freigeben, etwa bevor ein Client ein LLM startet."""
+    if not authorized():
+        print(f"API: Backend-Stopp von {request.remote_addr} ohne Berechtigung abgelehnt", flush=True)
+        return _problem("Backend-Stopp nur von localhost oder mit Token (Authorization: Bearer …).", 403)
+    with backend.lock:  # Prüfung und Stopp atomar, damit keine Anfrage dazwischenrutscht
+        busy, running = backend.busy, backend._running()
+        if running and not busy:
+            backend.stop()
+    if busy:
+        return _problem("Das Sprachmodell arbeitet gerade an einem Auftrag oder einer API-Anfrage.", 409, busy=busy)
+    if running:
+        info = gpu_info(0)
+        return jsonify(stopped=True, free_gib=round(info["free_gib"], 1) if info else None)
+    return jsonify(stopped=False, state="extern" if port_open() else "off")
+
+
 def shutdown(*_):
     """Strg+C und SIGTERM: Backend beenden und ohne Traceback raus. Offene Aufträge laufen beim nächsten Start weiter."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1017,6 +1324,8 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     VOICES.mkdir(parents=True, exist_ok=True)
+    for leftover in DATA.glob("api-*"):  # Zwischendateien von API-Anfragen, falls der Dienst hart beendet wurde
+        shutil.rmtree(leftover, ignore_errors=True)
     ensure_default_voice()
     load_jobs()
     threading.Thread(target=worker, daemon=True).start()
@@ -1028,7 +1337,7 @@ def main():
     except ImportError:
         app.run(HOST, PORT, threaded=True)
         return
-    serve(app, host=HOST, port=PORT, threads=12)
+    serve(app, host=HOST, port=PORT, threads=HTTP_THREADS)
 
 
 if __name__ == "__main__":

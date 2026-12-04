@@ -12,6 +12,7 @@ Web-Dienst fürs Heimnetz: Text eingeben oder DOCX/TXT hochladen, MP3 zurückbek
 - Nach Abbruch oder Neustart beim letzten fertigen Abschnitt weitermachen
 - Das Modell beim ersten Auftrag laden und nach Leerlauf wieder aus dem Grafikspeicher nehmen
 - Mehrere Stimmen über kurze Referenzclips
+- HTTP-API für andere Programme: ein Satz rein, ein WAV raus, im Dialekt von SGLang-Omni
 
 ## Voraussetzungen
 
@@ -50,6 +51,7 @@ audilekt/
 ├── templates/          Weboberfläche
 ├── config.toml         Einstellungen
 ├── requirements.txt    Python-Pakete
+├── tests/              Rauchtest der API mit Fake-Backend
 ├── drama-3/            Modell von Hugging Face (nicht im Repository)
 ├── voices/             Referenzclips (nicht im Repository)
 └── data/               Aufträge und MP3s (nicht im Repository)
@@ -79,6 +81,66 @@ echo "The exact words spoken in the clip." > voices/anna.txt
 - Die `.txt` enthält den exakten Wortlaut in UTF-8.
 - Ab zwei Stimmen erscheint auf der Seite eine Auswahl, ohne Neustart.
 - Fremde Stimmen nur mit Einwilligung der Person, das verlangt die Lizenz des Modells.
+
+## API
+
+Für andere Programme gibt es eine synchrone HTTP-API: Ein kurzer Text, typischerweise ein Satz, wird zu einem WAV mit 44,1 kHz, mono, 16 bit. Sie spricht den Dialekt von SGLang-Omni (`POST /v1/audio/speech`), die Feldnamen sind dieselben. Es gelten dieselben Stimmen, dieselbe Qualitätskontrolle und derselbe Lebenszyklus des Modells wie bei Aufträgen über die Seite.
+
+| Endpunkt | Zweck |
+|---|---|
+| `POST /v1/audio/speech` | Text zu WAV |
+| `GET /v1/audio/voices` | Stimmen aus `voices/`, als `{"voices": [...]}` |
+| `GET /health` | `{"status": "healthy", "backend": "off"}`, statt `off` auch `starting` oder `ready` |
+| `POST /api/backend/stop` | Modell beenden und VRAM freigeben, nur mit Berechtigung |
+
+Felder von `POST /v1/audio/speech`:
+
+- `input` (Pflicht): der Text, höchstens `api_max_chars` Zeichen. Er wird wie ein Dokument an Leerzeilen und Satzgrenzen in Abschnitte geteilt.
+- `voice`, gleichbedeutend `speaker`: eine Stimme aus `voices/`. Ohne Angabe oder mit `"default"` gilt die erste.
+- `references`: statt `voice` bis zu drei Inline-Stimmproben `{"data": "<base64>", "media_type": "audio/wav", "text": "<Wortlaut>"}` mit je höchstens 10 MB. `data` darf mit `data:audio/…;base64,` beginnen. Pfade und URLs sind nicht erlaubt. Nur mit Berechtigung, siehe [Sicherheit](#sicherheit).
+- `temperature`, `top_p`, `top_k`: ersetzen für diese Anfrage die Werte aus `config.toml`.
+- `max_new_tokens`: senkt die Längengrenze je Abschnitt, erhöht sie aber nie.
+- `seed`: geht ans Modell, Neuversuche bekommen `seed + 1`, `seed + 2`. Drama 3 unter SGLang-Omni 0.2.0 lehnt `seed` ab, die Anfrage endet dann mit 400 und der Meldung des Modells.
+- `response_format` gibt es nur als `"wav"`. `stream: true`, `speed` ungleich 1 und `sample_rate` ungleich 44100 lehnt die API ab, andere Felder wie `model` ignoriert sie.
+
+Jeder Abschnitt wird wie bei Aufträgen auf Stille und falsche Länge geprüft und bis zu `max_draws`-mal erzeugt. Die Abschnitte werden mit ihren Pausen aneinandergefügt, nach dem letzten ohne Pause und ohne Lautheitsnormalisierung. Dazu kommen drei Header:
+
+- `X-Audilekt-Chunks`: Anzahl der Abschnitte
+- `X-Audilekt-Draws`: Summe der Versuche
+- `X-Audilekt-Warning`: nur wenn ein Abschnitt keinen sauberen Take hatte, etwa `zu lang` oder `still, zu kurz`
+
+Fehler kommen als `{"error": "…"}`: 400 bei einer ungültigen Anfrage oder wenn das Modell sie ablehnt, 403 ohne Berechtigung, 409 ohne Stimme in `voices/`, 503 wenn das Modell nicht startet, nicht antwortet oder der VRAM nach `api_gpu_wait_sec` noch belegt ist.
+
+Ein Satz mit einer Stimme aus `voices/`, die Header landen auf dem Bildschirm:
+
+```bash
+curl -sS http://localhost:8090/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input": "Guten Morgen, das ist ein Test.", "voice": "en0"}' -o satz.wav -D -
+```
+
+Mit einer Inline-Stimmprobe aus `probe.wav` und `probe.txt`:
+
+```bash
+jq -n --rawfile data <(base64 -w0 probe.wav) --arg text "$(cat probe.txt)" \
+  '{input: "Guten Morgen, das ist ein Test.", references: [{data: $data, media_type: "audio/wav", text: $text}]}' |
+  curl -sS http://localhost:8090/v1/audio/speech -H 'Content-Type: application/json' --data-binary @- -o satz.wav
+```
+
+Das Modell beenden, etwa bevor ein anderes Programm die GPU braucht:
+
+```bash
+curl -sS -X POST http://localhost:8090/api/backend/stop
+```
+
+Die Antwort ist `{"stopped": true, "free_gib": 94.2}`. Läuft gerade ein Auftrag oder eine API-Anfrage, kommt 409 mit der Anzahl in `busy`. Von einem anderen Rechner aus braucht es den Token: `-H "Authorization: Bearer $TOKEN"`.
+
+Hinweise für Clients:
+
+- Die erste Anfrage nach Leerlauf lädt das Modell und blockiert so lange, das dauert einige Minuten. Den Client-Timeout mindestens auf `start_timeout_sec` setzen (1200 s).
+- Parallele Anfragen deutlich unter `http_threads` (32) halten, jede laufende Anfrage belegt einen Thread des Webservers.
+- Derselbe Request funktioniert auch direkt gegen `sgl-omni serve`, dort aber ohne Qualitätskontrolle, Stimmenordner und Lebenszyklus. Stimmen gibt es dort also nur als `references`, und `sample_rate` kennt SGLang-Omni 0.2.0 nicht.
+
+`tests/api_smoke.sh` prüft die API ohne GPU gegen ein Fake-Backend, auf den Ports 8091, 8092 und 8011.
 
 ## Konfiguration
 
@@ -119,6 +181,10 @@ loginctl enable-linger "$USER"
 ## Sicherheit
 
 Es gibt keinen Login, und der Dienst lauscht auf allen Netzwerkschnittstellen. Betreibe ihn nur in einem vertrauenswürdigen Netz.
+
+Das gilt auch für die API: Anfragen mit `voice` sind wie die Seite für jeden im Netz offen. Inline-Stimmproben (`references`) und `POST /api/backend/stop` brauchen eine Berechtigung, sonst wäre Audilekt im ganzen Netz ein offener Dienst zum Stimmenklonen. Berechtigt ist eine Anfrage von localhost, solange `trust_localhost = true` gilt, oder eine mit `Authorization: Bearer <api_token>`, wenn `api_token` gesetzt ist. Der Token geht unverschlüsselt über HTTP.
+
+Hinter einem Reverse-Proxy auf demselben Rechner kommt jede Anfrage von localhost und wäre damit berechtigt. Setze dort `trust_localhost = false` und gib berechtigten Clients einen `api_token`.
 
 ## Lizenzen
 

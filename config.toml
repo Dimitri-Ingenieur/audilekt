@@ -13,6 +13,13 @@ voices_dir = "voices"
 max_upload_mb = 50
 keep_days = 30                # fertige MP3s nach so vielen Tagen löschen
 
+# API (/v1/audio/speech)
+api_token = ""                # Bearer-Token für Zugriffe aus dem Netz, leer = ohne Token nur von localhost
+trust_localhost = true        # Anfragen von localhost gelten als berechtigt; hinter einem Reverse-Proxy auf false
+api_max_chars = 3000          # längster Text pro Anfrage in Zeichen
+api_gpu_wait_sec = 120        # so lange wartet eine Anfrage auf freien VRAM, dann 503
+http_threads = 32             # Threads des Webservers, jede laufende API-Anfrage belegt einen
+
 # Modell
 model = "./drama-3"           # lokaler Ordner oder Hugging-Face-Repo-ID
 backend_url = "http://127.0.0.1:8010"
