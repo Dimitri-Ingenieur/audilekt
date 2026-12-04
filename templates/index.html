@@ -30,6 +30,10 @@ h1{grid-area:head;margin:0 0 1.25rem;font:700 clamp(4rem,21vw,7rem)/.84 var(--co
 #box{min-width:0;margin:0;padding:0;border:0}
 #voiceRow{display:flex;align-items:center;gap:.75rem;margin-bottom:.75rem}
 select{flex:1;min-height:3rem;padding:0 .75rem;font:inherit;color:inherit;background:transparent;border:2px solid var(--ink);border-radius:3px}
+#opts{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:.5rem .75rem;margin-bottom:.75rem}
+#opts select{width:100%}
+#opts .check{grid-column:1/-1;display:flex;align-items:center;gap:.6rem;min-height:2.75rem;cursor:pointer}
+#opts input{flex:none;width:1.4rem;height:1.4rem;margin:0;accent-color:var(--ink)}
 #mode{display:flex;margin-bottom:.75rem;border:2px solid var(--ink);border-radius:3px}
 #mode label{flex:1 1 0;display:flex;min-width:0}
 #mode input{position:absolute;width:1px;height:1px;margin:0;opacity:0}
@@ -49,8 +53,8 @@ textarea::placeholder{color:inherit;opacity:.65}
 #go{display:flex;align-items:center;justify-content:center;width:100%;min-height:5rem;margin-top:.75rem;padding:.75rem 1rem;background:var(--slab);color:var(--on-slab);font:700 2.1rem/1 var(--cond);border:0;border-radius:3px;cursor:pointer}
 #go:disabled{opacity:.4;cursor:default}
 #go[aria-busy=true]{opacity:.75;cursor:progress}
-#box:disabled :is(#voiceRow,#mode,textarea,#drop){opacity:.6}
-#file:focus-visible+#pick,button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+#box:disabled :is(#voiceRow,#opts,#mode,textarea,#drop){opacity:.6}
+#file:focus-visible+#pick,button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible,textarea:focus-visible,pre:focus-visible,#opts input:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
 #mode:has(:focus-visible){outline:3px solid var(--ink);outline-offset:3px}
 #hint{margin:.6rem 0 0}
 #err{margin:.6rem 0 0;font-weight:600;color:var(--alarm);white-space:pre-line}
@@ -59,13 +63,15 @@ textarea::placeholder{color:inherit;opacity:.65}
 .job{padding-bottom:2.25rem}
 .job h2{margin:0;font:700 1.75rem/1.08 var(--cond);overflow-wrap:anywhere}
 .state{margin:.3rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
-.job[data-status=failed] .state{color:var(--alarm);font-weight:600}
+.job[data-status=failed] .state,.note{color:var(--alarm);font-weight:600}
+.note{margin:.3rem 0 0;overflow-wrap:anywhere}
 canvas{display:block;width:100%;height:5.5rem;margin-top:.9rem}
 audio{display:block;width:100%;margin-top:.9rem}
 details{margin-top:.6rem}
 summary{cursor:pointer;font-weight:600;min-height:2.75rem;display:flex;align-items:center}
 details ol{margin:.25rem 0 0;padding-left:1.4rem}
 details li{margin-bottom:.5rem;overflow-wrap:anywhere}
+details pre{margin:.25rem 0 0;padding:.6rem .75rem;max-height:24rem;overflow:auto;border:2px solid var(--ink);border-radius:3px;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
 .actions{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem 1.5rem;margin-top:.6rem}
 .actions a,.actions button{display:inline-flex;align-items:center;min-height:2.75rem;padding:0;background:none;border:0;color:inherit;font:600 1.0625rem/1 var(--text);text-decoration:underline;text-underline-offset:.2em;cursor:pointer}
 .actions a.save{padding:0 1.1rem;background:var(--slab);color:var(--on-slab);border-radius:3px;text-decoration:none}
@@ -81,29 +87,58 @@ details li{margin-bottom:.5rem;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
+{# Eingaben: text und file erzeugen Audio (tts), media erzeugt ein Transkript (stt). #}
+{% set modes = (['text', 'file'] if tts else []) + (['media'] if stt else []) %}
+{% set media_limit = (('%g GB' % (stt_max_upload_mb / 1024)) if stt_max_upload_mb >= 1024 else ('%d MB' % stt_max_upload_mb))|replace('.', ',') %}
 <main>
   <h1>{{ title }}</h1>
   <form id="add">
     <fieldset id="box">
-      <label id="voiceRow" hidden>Stimme <select id="voice"></select></label>
-      <div id="mode" role="radiogroup" aria-label="Eingabe">
+      <div id="mode" role="radiogroup" aria-label="Eingabe"{% if not tts %} hidden{% endif %}>
+        {% if tts %}
         <label><input type="radio" name="mode" value="text" checked><span>Text</span></label>
         <label><input type="radio" name="mode" value="file"><span>Dokument</span></label>
+        {% endif %}
+        {% if stt %}
+        <label><input type="radio" name="mode" value="media"{% if not tts %} checked{% endif %}><span>Aufnahme</span></label>
+        {% endif %}
       </div>
-      <textarea id="text" data-mode="text" aria-label="Text" placeholder="Text hier eingeben oder einfügen …"></textarea>
-      <div id="drop" data-mode="file" hidden>
-        <input id="file" type="file" multiple accept=".docx,.txt,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+      <label id="voiceRow" hidden>Stimme <select id="voice"></select></label>
+      <div id="opts" data-mode="media" hidden>
+        <label for="model"{% if stt_models|length < 2 %} hidden{% endif %}>Modell</label>
+        <select id="model"{% if stt_models|length < 2 %} hidden{% endif %}>
+          {% for name in stt_models %}<option{% if name == stt_default_model %} selected{% endif %}>{{ name }}</option>{% endfor %}
+        </select>
+        <label for="lang">Sprache</label>
+        <select id="lang">
+          <option value="" selected>Automatisch erkennen</option>
+          <option value="de">Deutsch</option>
+          <option value="en">English</option>
+          <option value="ru">Русский</option>
+          <option value="fr">Français</option>
+          <option value="es">Español</option>
+          <option value="it">Italiano</option>
+          <option value="pt">Português</option>
+          <option value="ja">日本語</option>
+          <option value="ko">한국어</option>
+          <option value="zh">中文</option>
+        </select>
+        <label class="check"><input id="diarize" type="checkbox" checked>Sprecher erkennen</label>
+      </div>
+      <textarea id="text" data-mode="text" aria-label="Text" placeholder="Text hier eingeben oder einfügen …"{% if not tts %} hidden{% endif %}></textarea>
+      <div id="drop" data-mode="file media" hidden>
+        <input id="file" type="file" multiple>
         <label id="pick" for="file">Dokument wählen</label>
         <span>oder hierher ziehen</span>
-        <ul id="chosen" aria-label="Gewählte Dokumente" hidden></ul>
+        <ul id="chosen" aria-label="Gewählte Dateien" hidden></ul>
       </div>
       <button id="go" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter">Audio erstellen</button>
     </fieldset>
-    <p id="hint"><span data-mode="text">Die erste Zeile wird zum Titel der MP3.</span><span data-mode="file" hidden>DOCX oder TXT bis {{ max_upload_mb }} MB.</span> Fertige MP3s bleiben {{ keep_days }} Tage.</p>
+    <p id="hint"><span data-mode="text"{% if not tts %} hidden{% endif %}>Die erste Zeile wird zum Titel der MP3. Fertige MP3s bleiben {{ keep_days }} Tage.</span><span data-mode="file" hidden>DOCX oder TXT bis {{ max_upload_mb }} MB. Fertige MP3s bleiben {{ keep_days }} Tage.</span><span data-mode="media" hidden>Audio oder Video bis {{ media_limit }}. Transkripte bleiben {{ keep_days }} Tage{% if not stt_keep_source %}, die Aufnahme wird nach dem Transkribieren gelöscht{% endif %}.</span></p>
     <p id="err" role="alert" hidden></p>
   </form>
   <section id="jobs" aria-label="Aufträge">
-    <p id="empty" hidden>Noch keine Aufträge. Sobald du ein Audio erstellst, erscheint es hier.</p>
+    <p id="empty" hidden>Noch keine Aufträge. Sobald du {% if tts and stt %}ein Audio oder ein Transkript{% elif stt %}ein Transkript{% else %}ein Audio{% endif %} erstellst, erscheint es hier.</p>
     <div id="list"></div>
   </section>
   <p id="gpu"></p>
@@ -112,14 +147,24 @@ details li{margin-bottom:.5rem;overflow-wrap:anywhere}
 const $=s=>document.querySelector(s), ACTIVE=new Set(['queued','preparing','waiting_gpu','starting','running','encoding']);
 const items=new Map(), list=$('#list'), err=$('#err');
 const form=$('#add'), box=$('#box'), textInput=$('#text'), fileInput=$('#file'), drop=$('#drop'), chosenList=$('#chosen'), go=$('#go');
-const MAX_BYTES={{ max_upload_mb }}*1048576;
-let timer, anyActive=false, mode='text', chosen=[], sending=false;
+// Was hier eingerichtet ist: text und file erzeugen Audio, media ein Transkript.
+const MODES={{ modes|tojson }}, TTS=MODES.includes('text'), STT=MODES.includes('media');
+const MEDIA_EXT={{ stt_extensions|tojson }}, START={{ start_mode|tojson }}, STT_NOTE={{ stt_note|tojson }};
+const MAX_BYTES={file:{{ max_upload_mb }}*1048576,media:{{ stt_max_upload_mb }}*1048576};
+const MAX_TEXT={file:'{{ max_upload_mb }} MB',media:{{ media_limit|tojson }}};
+const UI={text:{go:'Audio erstellen'},
+  file:{go:'Audio erstellen',pick:'Dokument wählen',accept:'.docx,.txt,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document'},
+  media:{go:'Transkript erstellen',pick:'Aufnahme wählen',accept:'audio/*,video/*,'+MEDIA_EXT.join(',')}};
+const WRONG=TTS&&STT?'Dieser Dateityp lässt sich weder vorlesen noch transkribieren.':TTS?'Nur .docx und .txt lassen sich vorlesen.':'Dieser Dateityp lässt sich nicht transkribieren.';
+const radios=[...document.querySelectorAll('#mode input')];
+let timer, anyActive=false, mode=MODES[0], picked={file:[],media:[]}, sending=false, voices=0;
 
 const num=(v,d=1)=>v.toFixed(d).replace('.',',');
 function span(s){s=Math.max(1,Math.round(s));if(s<60)return s+' Sek.';
   const h=Math.floor(s/3600),m=Math.round(s%3600/60);return h?`${h} Std. ${m} Min.`:`${m} Min.`}
 const plural=(n,one,many)=>n===1?`1 ${one}`:`${n} ${many}`;
-function say(j){switch(j.status){
+const size=b=>b<1048576?'unter 1 MB':b<1073741824?Math.round(b/1048576)+' MB':num(b/1073741824)+' GB';
+function say(j){if(j.kind==='stt')return sayScript(j);switch(j.status){
   case'queued':return'Wartet, bis die Aufträge davor fertig sind.';
   case'preparing':return'Text wird vorbereitet.';
   case'waiting_gpu':return`Wartet auf freien Grafikspeicher: ${j.detail}.`;
@@ -130,6 +175,20 @@ function say(j){switch(j.status){
   case'cancelled':return j.total?`Abgebrochen bei ${j.done} von ${plural(j.total,'Abschnitt','Abschnitten')}.`:'Abgebrochen.';
   case'failed':return j.error;
   default:return j.status}}
+// Transkriptionen: Die laufende Zeile schreibt der Worker (j.detail), das Ergebnis steht in j.stats.
+const langNames=window.Intl&&Intl.DisplayNames?new Intl.DisplayNames(['de'],{type:'language'}):null;
+function lang(c){if(!c||c==='unknown')return'unbekannt';try{return langNames&&langNames.of(c)||c}catch{return c}}
+function sayScript(j){const s=j.stats||{};switch(j.status){
+  case'queued':return'Wartet, bis die Aufträge davor fertig sind.';
+  case'preparing':return j.detail||'Aufnahme wird vorbereitet.';
+  case'running':return j.detail||'Transkription läuft.';
+  case'done':{if(!s.segments)return`${span(s.duration||0)} Aufnahme, darin keine Sprache erkannt.`;
+    const f=s.elapsed?s.duration/s.elapsed:0;
+    return`${span(s.duration)} Aufnahme`+(j.options.diarize&&!s.warning?`, ${plural(s.speakers,'Sprecher','Sprecher')}`:'')
+      +`, Sprache ${lang(s.language)}`+(f?`, ${num(f,f<10?1:0)}× schneller als Echtzeit transkribiert.`:'.')}
+  case'cancelled':return'Abgebrochen.';
+  case'failed':return j.error;
+  default:return j.status}}
 
 // Fortschritt als Wellenform. Lange Dokumente: ein Balken je Abschnitt. Kurze Texte: mehrere Balken je Abschnitt,
 // sonst wäre ein einzelner Satz nur ein Block. Laufende Abschnitte schwingen, beim Warten zieht ein Licht darüber.
@@ -138,6 +197,13 @@ function colors(){const c=getComputedStyle(document.documentElement),g=n=>c.getP
   return{'0':g('--wait'),'1':g('--now'),'2':g('--stripe'),'3':g('--flag')}}
 function seeded(text){let s=0;for(const ch of text)s=Math.imul(31,s)+ch.charCodeAt(0)|0;
   return()=>{s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+// Eine Transkription hat keine Abschnitte. Sie bekommt 48 gedachte, die sich nach Prozent füllen,
+// und zeigt damit dieselbe Wellenform wie ein Vorlese-Auftrag.
+const SLOTS=48;
+function fill(e,j){
+  if(!e.slots){const rand=seeded(j.id+'/stt');e.slots=Array.from({length:SLOTS},()=>1+Math.floor(rand()*9)).join('')}
+  const run=j.status==='running',at=run?Math.floor(SLOTS*j.percent/100):0;
+  j.heights=e.slots;j.states=Array.from({length:SLOTS},(_,i)=>i<at?'2':run&&i===at?'1':'0').join('')}
 function layout(j,W,r){
   const n=j.states.length,room=Math.max(1,Math.floor(W/(7*r)));
   if(n>=room){const step=W/n,gap=step>=4*r?Math.max(r,step*.3):0;
@@ -176,11 +242,13 @@ calm.addEventListener('change',animateSoon);
 async function act(url,method='POST'){await fetch(url,{method});await refresh()}
 function button(label,fn){const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;return b}
 function buildActions(e,j){
-  const a=e.actions;a.replaceChildren();
+  const a=e.actions,stt=j.kind==='stt';a.replaceChildren();
   if(ACTIVE.has(j.status))a.append(button('Abbrechen',()=>act(`/api/jobs/${j.id}/cancel`)));
-  if(j.status==='done'){const s=document.createElement('a');s.className='save';s.href=`/files/${j.id}?dl=1`;
+  if(j.status==='done'&&!stt){const s=document.createElement('a');s.className='save';s.href=`/files/${j.id}?dl=1`;
     s.download=j.download_name;s.textContent='MP3 laden';a.append(s)}
-  if(j.status==='failed'||j.status==='cancelled')a.append(button('Fortsetzen',()=>act(`/api/jobs/${j.id}/retry`)));
+  if(j.status==='done'&&stt)for(const fmt of['txt','srt','json']){const s=document.createElement('a');
+    if(fmt==='txt')s.className='save';s.href=`/files/${j.id}/${fmt}?dl=1`;s.download='';s.textContent=`${fmt.toUpperCase()} laden`;a.append(s)}
+  if(j.status==='failed'||j.status==='cancelled')a.append(button(stt?'Wiederholen':'Fortsetzen',()=>act(`/api/jobs/${j.id}/retry`)));
   if(!ACTIVE.has(j.status))a.append(button('Löschen',()=>{if(confirm(`${j.name} löschen?`))act(`/api/jobs/${j.id}`,'DELETE')}));
 }
 function buildWarnings(e,j){
@@ -189,67 +257,95 @@ function buildWarnings(e,j){
   e.summary.textContent=`${plural(n,'Abschnitt','Abschnitte')} unsicher, bitte anhören`;
   e.noteList.replaceChildren(...j.warnings.map(w=>{const li=document.createElement('li');li.textContent=w.text;return li}));
 }
+// Das Transkript wird erst geholt, wenn jemand es aufklappt.
+async function read(e){
+  if(e.read)return;e.read=true;e.script.textContent='Wird geladen …';
+  try{const r=await fetch(`/files/${e.job.id}/txt`,{cache:'no-store'});if(!r.ok)throw 0;const t=await r.text();
+    e.script.textContent=t.length>30000?t.slice(0,30000)+'\n\n[… gekürzt. Vollständig in der TXT-Datei.]':t}
+  catch{e.read=false;e.script.textContent='Das Transkript ließ sich nicht laden.'}}
 function make(j){
   const e=document.createElement('article');e.className='job';
-  e.innerHTML='<h2></h2><p class="state"></p><canvas hidden role="img"></canvas><div class="player"></div><details hidden><summary></summary><ol></ol></details><div class="actions"></div>';
+  e.innerHTML='<h2></h2><p class="state"></p><canvas hidden role="img"></canvas><div class="player"></div><p class="note" hidden></p><details hidden><summary></summary><ol></ol><pre tabindex="0" hidden></pre></details><div class="actions"></div>';
   e.querySelector('h2').textContent=j.name;
-  e.stateLine=e.querySelector('.state');e.cv=e.querySelector('canvas');e.player=e.querySelector('.player');
-  e.notes=e.querySelector('details');e.summary=e.querySelector('summary');e.noteList=e.querySelector('ol');e.actions=e.querySelector('.actions');
+  e.stateLine=e.querySelector('.state');e.cv=e.querySelector('canvas');e.player=e.querySelector('.player');e.note=e.querySelector('.note');
+  e.notes=e.querySelector('details');e.summary=e.querySelector('summary');e.noteList=e.querySelector('ol');e.script=e.querySelector('pre');e.actions=e.querySelector('.actions');
+  if(j.kind==='stt'){e.summary.textContent='Transkript ansehen';e.noteList.hidden=true;e.script.hidden=false;
+    e.notes.addEventListener('toggle',()=>{if(e.notes.open)read(e)})}
   return e}
 function update(e,j){
+  const stt=j.kind==='stt';if(stt&&ACTIVE.has(j.status)&&j.status!=='queued')fill(e,j);   // wartend ohne Wellenform, wie beim Vorlesen
   e.job=j;e.stateLine.textContent=say(j);
   const strip=!!j.states;e.cv.hidden=!strip;
   if(strip){e.cv.setAttribute('aria-label',say(j));paint(e,performance.now(),colors())}
   if(e.dataset.status!==j.status){e.dataset.status=j.status;buildActions(e,j);
-    if(j.status==='done'&&!e.player.firstChild){const a=document.createElement('audio');a.controls=true;a.preload='none';a.src=`/files/${j.id}`;e.player.append(a)}}
-  buildWarnings(e,j)}
+    if(stt){const done=j.status==='done',w=done&&j.stats.warning;
+      e.notes.hidden=!done||!j.stats.segments;e.note.hidden=!w;e.note.textContent=w||''}
+    else if(j.status==='done'&&!e.player.firstChild){const a=document.createElement('audio');a.controls=true;a.preload='none';a.src=`/files/${j.id}`;e.player.append(a)}}
+  if(!stt)buildWarnings(e,j)}
+const showVoice=()=>{$('#voiceRow').hidden=mode==='media'||voices<2};
 function draw(s){
   const sel=$('#voice'),key=s.voices.join('|');
-  if(sel.dataset.key!==key){sel.dataset.key=key;sel.replaceChildren(...s.voices.map(v=>{const o=document.createElement('option');o.textContent=v;return o}));$('#voiceRow').hidden=s.voices.length<2}
+  if(sel.dataset.key!==key){sel.dataset.key=key;sel.replaceChildren(...s.voices.map(v=>{const o=document.createElement('option');o.textContent=v;return o}));voices=s.voices.length;showVoice()}
   const seen=new Set(s.jobs.map(j=>j.id));
   for(const[id,e]of items)if(!seen.has(id)){e.remove();items.delete(id)}
   s.jobs.forEach((j,i)=>{let e=items.get(j.id);if(!e){e=make(j);items.set(j.id,e)}
     if(list.children[i]!==e)list.insertBefore(e,list.children[i]||null);update(e,j)});
   $('#empty').hidden=s.jobs.length>0;
   anyActive=s.jobs.some(j=>ACTIVE.has(j.status));
-  const b=s.backend;let t={off:'Sprachmodell nicht geladen.',starting:'Sprachmodell wird geladen.',ready:'Sprachmodell geladen.'}[b.state];
+  const b=s.backend;let t=TTS?{off:'Sprachmodell nicht geladen.',starting:'Sprachmodell wird geladen.',ready:'Sprachmodell geladen.'}[b.state]:'';
   if(b.total_gib)t+=` GPU ${b.util} %, Speicher ${Math.round(b.used_gib)} von ${Math.round(b.total_gib)} GB.`;
-  $('#gpu').textContent=t;animateSoon()}
+  if(STT_NOTE)t+=` Transkription ist nicht eingerichtet: ${STT_NOTE}.`;
+  $('#gpu').textContent=t.trim();animateSoon()}
 function complain(m){err.textContent=m;err.hidden=!m}
 let offline=false;
-async function refresh(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw 0;draw(await r.json());if(offline){offline=false;complain('')}}
+async function refresh(){try{const r=await fetch(STT?'/api/state?kind=all':'/api/state',{cache:'no-store'});if(!r.ok)throw 0;draw(await r.json());if(offline){offline=false;complain('')}}
   catch{offline=true;complain('Der Server antwortet nicht. Die Seite versucht es weiter.')}}
 function schedule(){clearTimeout(timer);timer=setTimeout(async()=>{await refresh();schedule()},document.hidden?15000:anyActive?1500:6000)}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh();schedule()}});
 addEventListener('resize',()=>{const pal=colors();for(const e of items.values())if(e.job&&e.job.states)paint(e,performance.now(),pal)});
 
-// Eingabe: Text oder Dokumente. Erst „Audio erstellen“ legt die Aufträge an.
-function ready(){go.disabled=mode==='text'?!textInput.value.trim():!chosen.length}
+// Eingabe: Text, Dokumente oder Aufnahmen. Erst der große Knopf legt die Aufträge an.
+function ready(){go.disabled=mode==='text'?!textInput.value.trim():!picked[mode].length}
 function setMode(m){
-  mode=m;form.elements.namedItem('mode').value=m;
-  for(const el of document.querySelectorAll('[data-mode]'))el.hidden=el.dataset.mode!==m;
+  mode=m;for(const r of radios)r.checked=r.value===m;
+  for(const el of document.querySelectorAll('[data-mode]'))el.hidden=!el.dataset.mode.split(' ').includes(m);
+  if(m!=='text'){fileInput.accept=UI[m].accept;$('#pick').textContent=UI[m].pick}
+  go.textContent=UI[m].go;showVoice();
   try{localStorage.setItem('audilekt.mode',m)}catch{}
-  ready()}
+  showChosen()}
 function showChosen(){
-  chosenList.replaceChildren(...chosen.map(f=>{
+  const mine=picked[mode]||[];
+  chosenList.replaceChildren(...mine.map(f=>{
     const li=document.createElement('li'),name=document.createElement('span'),x=document.createElement('button');
-    name.textContent=f.name;x.type='button';x.textContent='×';x.title='Entfernen';x.setAttribute('aria-label',`${f.name} entfernen`);
-    x.onclick=()=>{chosen=chosen.filter(c=>c!==f);showChosen()};
+    name.textContent=mode==='media'?`${f.name} (${size(f.size)})`:f.name;x.type='button';x.textContent='×';x.title='Entfernen';x.setAttribute('aria-label',`${f.name} entfernen`);
+    x.onclick=()=>{picked[mode]=picked[mode].filter(c=>c!==f);showChosen()};
     li.append(name,x);return li}));
-  chosenList.hidden=!chosen.length;ready()}
+  chosenList.hidden=!mine.length;ready()}
+// Jede Datei landet nach ihrer Endung beim Vorlesen oder beim Transkribieren, egal welche Eingabe gerade offen ist.
+const kindOf=n=>MEDIA_EXT.includes(n.slice(n.lastIndexOf('.')).toLowerCase())?'media':/\.(docx|txt)$/i.test(n)?'file':'';
 function choose(files){
-  const problems=[];
-  for(const f of files){
-    if(!/\.(docx|txt)$/i.test(f.name))problems.push(`${f.name}: Nur .docx und .txt lassen sich vorlesen.`);
-    else if(f.size>MAX_BYTES)problems.push(`${f.name} ist größer als {{ max_upload_mb }} MB.`);
-    else if(!chosen.some(c=>c.name===f.name&&c.size===f.size&&c.lastModified===f.lastModified))chosen.push(f)}
-  complain(problems.join('\n'));showChosen()}
+  const problems=[],got=new Set();
+  for(const f of files){const k=kindOf(f.name);
+    if(!MODES.includes(k))problems.push(`${f.name}: ${WRONG}`);
+    else if(f.size>MAX_BYTES[k])problems.push(`${f.name} ist größer als ${MAX_TEXT[k]}.`);
+    else{got.add(k);if(!picked[k].some(c=>c.name===f.name&&c.size===f.size&&c.lastModified===f.lastModified))picked[k].push(f)}}
+  complain(problems.join('\n'));
+  if(got.size&&!got.has(mode))setMode([...got][0]);else showChosen()}
 async function post(fields,failed){
   const fd=new FormData();for(const[k,v]of Object.entries(fields))fd.append(k,v);
   if($('#voice').value)fd.append('voice',$('#voice').value);
   try{const r=await fetch('/api/jobs',{method:'POST',body:fd});if(r.ok)return'';
     const b=await r.json().catch(()=>({}));return b.error||failed}
   catch{return`${failed} Ist der Server erreichbar?`}}
+// Aufnahmen können Gigabytes groß sein: Upload mit Fortschritt, den fetch nicht meldet.
+function upload(f,tick){return new Promise(done=>{
+  const fd=new FormData(),x=new XMLHttpRequest(),failed=`Upload von ${f.name} fehlgeschlagen.`;
+  fd.append('model',$('#model').value);fd.append('language',$('#lang').value);fd.append('diarize',$('#diarize').checked?'1':'0');fd.append('file',f);
+  x.open('POST','/api/stt/jobs');
+  x.upload.onprogress=e=>{if(e.lengthComputable)tick(Math.floor(100*e.loaded/e.total))};
+  x.onload=()=>{if(x.status===201)return done('');let b={};try{b=JSON.parse(x.responseText)}catch{}done(b.error||failed)};
+  x.onerror=()=>done(`${failed} Ist der Server erreichbar?`);
+  x.send(fd)})}
 form.addEventListener('submit',async e=>{
   e.preventDefault();if(sending||go.disabled)return;
   const label=go.textContent,problems=[];
@@ -258,32 +354,43 @@ form.addEventListener('submit',async e=>{
     const p=await post({text:textInput.value},'Der Text ließ sich nicht senden.');
     if(p)problems.push(p);else textInput.value='';
     await refresh()}
-  else{go.textContent='Wird hochgeladen …';
-    for(const f of[...chosen]){const p=await post({file:f},`Upload von ${f.name} fehlgeschlagen.`);
-      if(p)problems.push(p);else chosen=chosen.filter(c=>c!==f);
+  else if(mode==='file'){go.textContent='Wird hochgeladen …';
+    for(const f of[...picked.file]){const p=await post({file:f},`Upload von ${f.name} fehlgeschlagen.`);
+      if(p)problems.push(p);else picked.file=picked.file.filter(c=>c!==f);
+      showChosen();await refresh()}}
+  else{const all=[...picked.media];
+    for(const[i,f]of all.entries()){const tag=all.length>1?`Lädt ${i+1}/${all.length} hoch …`:'Lädt hoch …';go.textContent=tag;
+      const p=await upload(f,pct=>{go.textContent=`${tag} ${pct} %`});
+      if(p)problems.push(p);else picked.media=picked.media.filter(c=>c!==f);
       showChosen();await refresh()}}
   go.textContent=label;go.removeAttribute('aria-busy');box.disabled=false;sending=false;
   complain(problems.join('\n'));ready();schedule()});
-for(const r of form.elements.namedItem('mode'))r.addEventListener('change',()=>{complain('');setMode(r.value)});
+for(const r of radios)r.addEventListener('change',()=>{complain('');setMode(r.value)});
 textInput.addEventListener('input',ready);
-form.addEventListener('keydown',e=>{if(e.key!=='Enter')return;   // Strg+Enter erstellt, Enter am Umschalter nicht
-  if(e.ctrlKey||e.metaKey){e.preventDefault();go.click()}else if(e.target.type==='radio')e.preventDefault()});
+form.addEventListener('keydown',e=>{if(e.key!=='Enter')return;   // Strg+Enter erstellt, Enter am Umschalter oder Häkchen nicht
+  if(e.ctrlKey||e.metaKey){e.preventDefault();go.click()}else if(e.target.type==='radio'||e.target.type==='checkbox')e.preventDefault()});
 fileInput.addEventListener('change',()=>{choose([...fileInput.files]);fileInput.value=''});
 addEventListener('pageshow',ready);
 
-// Dateien lassen sich auf die ganze Seite ziehen: Beim Ziehen zeigt die Seite das Dokumentfeld,
-// ohne Ablegen kehrt sie zur vorigen Eingabe zurück.
+// Dateien lassen sich auf die ganze Seite ziehen: Beim Ziehen zeigt die Seite das passende Feld,
+// ohne Ablegen kehrt sie zur vorigen Eingabe zurück. Den Typ verrät der Browser schon beim Ziehen,
+// die Endung erst beim Ablegen; choose() ordnet dann endgültig zu.
 const carriesFiles=e=>!!e.dataTransfer&&[...e.dataTransfer.types].includes('Files');
+const sound=t=>/^(audio|video)\//.test(t);
+function dragMode(e){const types=[...(e.dataTransfer.items||[])].map(i=>i.type);
+  if(STT&&types.some(sound))return'media';
+  if(TTS&&(mode==='text'||types.some(t=>t&&!sound(t))))return'file';
+  return mode==='text'?'media':mode}
 let depth=0,before=null;
 function endDrag(restore){depth=0;drop.classList.remove('over');if(restore&&before)setMode(before);before=null}
 addEventListener('dragenter',e=>{if(!carriesFiles(e))return;e.preventDefault();
-  if(depth++===0&&!sending){if(mode!=='file'){before=mode;setMode('file')}drop.classList.add('over')}});
+  if(depth++===0&&!sending){const m=dragMode(e);if(mode!==m){before=mode;setMode(m)}drop.classList.add('over')}});
 addEventListener('dragover',e=>{if(carriesFiles(e)){e.preventDefault();e.dataTransfer.dropEffect=sending?'none':'copy'}});
 addEventListener('dragleave',e=>{if(carriesFiles(e)&&--depth<=0)endDrag(true)});
 addEventListener('drop',e=>{if(!carriesFiles(e))return;e.preventDefault();endDrag(false);if(!sending)choose([...e.dataTransfer.files])});
 
 let saved;try{saved=localStorage.getItem('audilekt.mode')}catch{}
-box.disabled=false;setMode(saved==='file'?'file':'text');
+box.disabled=false;setMode(MODES.includes(START)?START:MODES.includes(saved)?saved:MODES[0]);
 refresh().then(schedule);
 </script>
 </body>

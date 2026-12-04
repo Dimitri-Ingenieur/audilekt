@@ -4,6 +4,11 @@ tts_webui.py: Text eingeben oder DOCX/TXT hochladen, MP3 bekommen. Start in der 
 Startet Fish Audio Drama 3 (SGLang-Omni) bei Bedarf selbst, Merge und Encoding über ffmpeg.
 Dazu eine synchrone Speech-API im Dialekt von SGLang-Omni: POST /v1/audio/speech macht aus einem Satz ein WAV.
 
+Und andersherum: Audio oder Video hochladen, Transkript bekommen (TXT, SRT, JSON), auf derselben Seite.
+Whisper und pyannote laufen dafür je Auftrag in einem eigenen Prozess (stt_worker.py) mit dem Python
+der Whisper-Umgebung (stt_python). Beide Auftragsarten teilen sich eine Warteschlange, auf der GPU
+rechnet also immer nur ein Auftrag.
+
 Einstellungen stehen in config.toml, jede lässt sich per TTS_*-Umgebungsvariable überschreiben.
 """
 from __future__ import annotations
@@ -123,6 +128,17 @@ FFMPEG = _env("TTS_FFMPEG", "/usr/bin/ffmpeg" if Path("/usr/bin/ffmpeg").exists(
 MP3_BITRATE = _env("TTS_MP3_BITRATE", "128k")
 LOUDNORM = _env("TTS_LOUDNORM", 1, int)
 
+# Transkription (Audio/Video → Text): stt_worker.py läuft je Auftrag als eigener Prozess.
+ENABLE_TTS = _env("TTS_ENABLE_TTS", 1, int)              # 0 = nur transkribieren (Rechner ohne Drama 3)
+ENABLE_STT = _env("TTS_ENABLE_STT", 1, int)              # 0 = nur vorlesen, alles wie bisher
+STT_PYTHON = os.path.expanduser(_env("TTS_STT_PYTHON", sys.executable))  # Python der Whisper-Umgebung
+STT_WORKER = (BASE / os.path.expanduser(_env("TTS_STT_WORKER", "stt_worker.py"))).resolve()
+STT_MODELS = (BASE / os.path.expanduser(_env("TTS_STT_MODELS_DIR", str(STT_WORKER.parent / "models")))).resolve()
+STT_MODEL = _env("TTS_STT_MODEL", "large-v3")            # vorausgewähltes Modell
+STT_MAX_UPLOAD_MB = _env("TTS_STT_MAX_UPLOAD_MB", 4096, int)
+STT_MIN_FREE_GIB = _env("TTS_STT_MIN_FREE_GIB", 10.0, float)  # weniger frei: unbenutztes TTS-Backend weicht, 0 = nie
+STT_KEEP_SOURCE = _env("TTS_STT_KEEP_SOURCE", 0, int)    # 1 = Aufnahme nach dem Transkribieren behalten
+
 for _key in sorted(_CONFIG.keys() - _KNOWN_KEYS):
     print(f"config.toml: unbekannter Schlüssel {_key!r} wird ignoriert", flush=True)
 
@@ -133,6 +149,11 @@ MAX_REFERENCE_BYTES = 10 * 1024 * 1024   # Inline-Stimmprobe dekodiert, wie MAX_
 JOBS_DIR = DATA / "jobs"
 BACKEND_LOG = DATA / "backend.log"
 ACTIVE = {"queued", "preparing", "waiting_gpu", "starting", "running", "encoding"}
+STT_LOG = DATA / "stt.log"
+MEDIA_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".wma", ".aac",
+                    ".mp4", ".mkv", ".avi", ".mov", ".webm"}
+_MEDIA_SUFFIX = re.compile("(?i)(?:%s)$" % "|".join(re.escape(e) for e in sorted(MEDIA_EXTENSIONS)))
+STT_FORMATS = {"txt": "text/plain", "srt": "application/x-subrip", "json": "application/json"}
 
 
 class BackendError(RuntimeError):
@@ -505,9 +526,9 @@ def gpu_info(max_age=3.0):
     return info
 
 
-def _log_tail(chars=700):
+def _log_tail(chars=700, path=BACKEND_LOG):
     try:
-        return BACKEND_LOG.read_text("utf-8", "replace")[-chars:].strip()
+        return path.read_text("utf-8", "replace")[-chars:].strip()
     except OSError:
         return ""
 
@@ -661,7 +682,7 @@ backend = Backend()
 # ---------------------------------------------------------------- Aufträge
 class Job:
     FIELDS = ("id", "name", "source", "voice", "created", "finished", "status", "detail", "error",
-              "total", "done", "audio_sec", "factor", "warnings")
+              "total", "done", "audio_sec", "factor", "warnings", "kind", "options", "percent", "stats")
 
     def __init__(self, **values):
         self.id = self.name = self.source = self.voice = ""
@@ -671,6 +692,10 @@ class Job:
         self.audio_sec = 0.0
         self.factor = None
         self.warnings = []
+        self.kind = "tts"            # "tts": Text → MP3, "stt": Audio/Video → Transkript
+        self.options = {}            # stt: model, language, diarize
+        self.percent = 0             # stt: Fortschritt, den der Worker meldet
+        self.stats = {}              # stt: Segmente, Sprecher, Sprache, Dauer, Rechenzeit
         for key in self.FIELDS:
             if key in values:
                 setattr(self, key, values[key])
@@ -691,12 +716,17 @@ class Job:
     def title(self):
         """Name ohne Endung des hochgeladenen Dokuments, für MP3-Tag und Dateiname.
         Nicht Path.stem: Aus dem Namen eines Textes wie "Kapitel 1. Anfang" würde sonst "Kapitel 1"."""
+        if self.kind == "stt":
+            return _MEDIA_SUFFIX.sub("", self.name)
         return re.sub(r"(?i)\.(?:docx|txt)$", "", self.name)
+
+    def file_name(self, extension, fallback="audio"):
+        stem = " ".join(re.sub(r'[\x00-\x1f/\\:*?"<>|]+', " ", self.title).split()).rstrip(". ")
+        return f"{stem or fallback}.{extension}"
 
     @property
     def mp3_name(self):
-        stem = " ".join(re.sub(r'[\x00-\x1f/\\:*?"<>|]+', " ", self.title).split()).rstrip(". ")
-        return f"{stem or 'audio'}.mp3"
+        return self.file_name("mp3")
 
     def save(self):
         if not self.dir.exists():
@@ -710,8 +740,11 @@ class Job:
         self.save()
 
     def public(self):
-        data = {k: getattr(self, k) for k in ("id", "name", "status", "detail", "error", "total", "done",
+        data = {k: getattr(self, k) for k in ("id", "kind", "name", "status", "detail", "error", "total", "done",
                                               "audio_sec", "factor", "warnings")}
+        if self.kind == "stt":
+            data.update(percent=self.percent, stats=self.stats, options=self.options)
+            return data
         data["download_name"] = self.mp3_name
         if self.status in ACTIVE and self.states:
             with self.lock:
@@ -861,7 +894,180 @@ def prepare_progress(job, chunks):
     return [i for i in range(len(chunks)) if states[i] == PENDING]
 
 
+# ---------------------------------------------------------------- Transkription (Whisper)
+_stt_proc = None             # laufender Worker-Prozess, für Abbruch und Beenden
+
+
+def list_stt_models():
+    """Installierte CTranslate2-Modelle, das voreingestellte zuerst."""
+    try:
+        names = sorted(p.name for p in (STT_MODELS / "faster-whisper").iterdir() if (p / "model.bin").is_file())
+    except OSError:
+        return []
+    return sorted(names, key=lambda name: name != STT_MODEL)
+
+
+def stt_problem():
+    """Grund, warum hier nicht transkribiert werden kann. Leer, wenn alles da ist."""
+    if not ENABLE_STT:
+        return "abgeschaltet (enable_stt = 0)"
+    if not STT_WORKER.is_file():
+        return f"{STT_WORKER} fehlt"
+    if shutil.which(STT_PYTHON) is None:
+        return f"Python der Whisper-Umgebung nicht gefunden: {STT_PYTHON}"
+    if not list_stt_models():
+        return f"keine Modelle unter {STT_MODELS / 'faster-whisper'}"
+    return ""
+
+
+def stt_command(job):
+    options = job.options
+    command = [STT_PYTHON, "-u", str(STT_WORKER), str(job.dir / job.source), "--out-dir", str(job.dir),
+               "--name", "transcript", "--model", options.get("model") or STT_MODEL]
+    if options.get("language"):
+        command += ["--language", options["language"]]
+    if not options.get("diarize", True):
+        command.append("--no-diarize")
+    return command
+
+
+def stt_environment():
+    env = dict(os.environ, WHISPER_MODELS_DIR=str(STT_MODELS), PYTHONUNBUFFERED="1")
+    python = shutil.which(STT_PYTHON)
+    if python:                   # wie eine aktivierte Umgebung: deren bin/ vorn im PATH
+        env["PATH"] = f"{Path(python).parent}:{env.get('PATH', '')}"
+        prefix = Path(python).parent.parent
+        if (prefix / "conda-meta").is_dir():
+            env["CONDA_PREFIX"], env["CONDA_DEFAULT_ENV"] = str(prefix), prefix.name
+    env.setdefault("WHISPER_FFMPEG", FFMPEG)
+    return env
+
+
+def kill_group(proc, grace=10):
+    """Beendet einen mit start_new_session gestarteten Prozess samt Kindern (ffmpeg)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(10)
+
+
+def stop_stt_worker(grace=10):
+    proc = _stt_proc
+    if proc is not None:
+        kill_group(proc, grace)
+
+
+def free_gpu_for_stt(job):
+    """Ein selbst gestartetes TTS-Backend bleibt für den nächsten Vorlese-Auftrag geladen, solange Whisper
+    daneben Platz hat (der Worker bemisst seine Batchgröße am freien VRAM). Ist zu wenig frei, wird das
+    unbenutzte Backend beendet; der nächste Vorlese-Auftrag startet es wieder."""
+    if STT_MIN_FREE_GIB <= 0 or backend.busy or not backend._running():
+        return
+    info = gpu_info(0)
+    if info is None or info["free_gib"] >= STT_MIN_FREE_GIB:
+        return
+    job.set("preparing", "Das Sprachmodell wird entladen, damit Whisper Platz hat.")
+    backend.stop()
+
+
+def _read_stt_output(job, proc, result):
+    """Der Worker meldet auf stdout JSON-Zeilen: {"pct", "step"}, am Ende {"done", "stats"} oder {"error"}."""
+    for line in proc.stdout:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        if "pct" in message:
+            try:
+                job.percent = max(0, min(100, int(message["pct"])))
+            except (TypeError, ValueError):
+                pass
+            job.detail = str(message.get("step", ""))[:200]
+        if message.get("done") or "error" in message:
+            result.update(message)
+
+
+def run_stt_job(job):
+    global _stt_proc
+    job.stop.clear()
+    job.error = ""
+    job.percent, job.stats = 0, {}
+    job.set("preparing")
+    proc = reader = None
+    try:
+        problem = stt_problem()
+        if problem:
+            raise RuntimeError(f"Transkription ist hier nicht eingerichtet: {problem}.")
+        if not (job.dir / job.source).is_file():
+            raise RuntimeError("Die hochgeladene Datei ist nicht mehr vorhanden.")
+        free_gpu_for_stt(job)
+        if job.stop.is_set():
+            raise Cancelled
+        result = {}
+        with STT_LOG.open("ab") as log:
+            log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')}  {job.id}  {job.name}\n".encode("utf-8"))
+            log.flush()
+            try:
+                proc = subprocess.Popen(stt_command(job), env=stt_environment(), stdout=subprocess.PIPE,
+                                        stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+                                        cwd=STT_WORKER.parent)
+            except OSError as exc:
+                raise RuntimeError(f"Der Whisper-Prozess lässt sich nicht starten ({exc}).") from exc
+        _stt_proc = proc
+        job.set("running", "Whisper wird gestartet.")
+        reader = threading.Thread(target=_read_stt_output, args=(job, proc, result), daemon=True)
+        reader.start()
+        while proc.poll() is None:
+            if job.stop.wait(0.5):
+                raise Cancelled
+        reader.join(10)
+        if proc.returncode != 0 or not result.get("done"):
+            raise RuntimeError(result.get("error") or f"Der Whisper-Prozess endete mit Code {proc.returncode}. "
+                               "Ende von data/stt.log:\n" + _log_tail(path=STT_LOG))
+        if any(not (job.dir / f"transcript.{name}").is_file() for name in STT_FORMATS):
+            raise RuntimeError("Der Whisper-Prozess hat kein vollständiges Transkript geschrieben.")
+        job.stats = dict(result.get("stats") or {})
+        if result.get("warning"):
+            job.stats["warning"] = str(result["warning"])
+        if not STT_KEEP_SOURCE:
+            (job.dir / job.source).unlink(missing_ok=True)
+        job.percent = 100
+        job.finished = time.time()
+        job.set("done")
+    except Cancelled:
+        job.set("cancelled")
+    except Exception as exc:  # Meldung landet in der Oberfläche
+        job.error = str(exc) or exc.__class__.__name__
+        job.finished = time.time()
+        job.set("failed")
+    finally:
+        if proc is not None:
+            kill_group(proc)
+        if reader is not None:
+            reader.join(5)
+        _stt_proc = None
+        for leftover in job.dir.glob("*.16k.wav*"):
+            leftover.unlink(missing_ok=True)
+        if job.deleted:
+            shutil.rmtree(job.dir, ignore_errors=True)
+
+
 def run_job(job):
+    if job.kind == "stt":
+        run_stt_job(job)
+        return
     job.stop.clear()
     job.error = ""
     job.set("preparing")
@@ -1106,7 +1312,8 @@ def join_wavs(folder, chunks):
 
 # ---------------------------------------------------------------- Web
 app = Flask(__name__, template_folder=str(BASE / "templates"))
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+# Obergrenze der ganzen App. Dokumente prüft create_job() selbst gegen max_upload_mb.
+app.config["MAX_CONTENT_LENGTH"] = max(MAX_UPLOAD_MB, STT_MAX_UPLOAD_MB if ENABLE_STT else 0) * 1024 * 1024
 app.config["MAX_FORM_MEMORY_SIZE"] = MAX_UPLOAD_MB * 1024 * 1024   # eingegebener Text, Flask erlaubt sonst 500 kB
 app.config["TEMPLATES_AUTO_RELOAD"] = True               # Änderungen am Template ohne Neustart
 
@@ -1131,18 +1338,43 @@ def authorized():
 
 @app.errorhandler(413)
 def _too_large(_):
-    return _problem(f"Die Datei oder der Text ist größer als {MAX_UPLOAD_MB} MB.", 413)
+    limit = STT_MAX_UPLOAD_MB if request.path.startswith("/api/stt") else MAX_UPLOAD_MB
+    return _problem(f"Die Datei oder der Text ist größer als {limit} MB.", 413)
+
+
+def _page(start_mode=""):
+    """index.html zeigt, was hier eingerichtet ist: Text und Dokument (tts), Aufnahme (stt)."""
+    problem = stt_problem()
+    if problem and not ENABLE_TTS:
+        return (f"Transkription ist hier nicht eingerichtet: {problem}.", 503,
+                {"Content-Type": "text/plain; charset=utf-8"})
+    page = render_template("index.html", title=TITLE, max_upload_mb=MAX_UPLOAD_MB, keep_days=KEEP_DAYS,
+                           tts=bool(ENABLE_TTS), stt=not problem, stt_note=problem if ENABLE_STT else "",
+                           start_mode=start_mode, stt_models=list_stt_models(), stt_default_model=STT_MODEL,
+                           stt_max_upload_mb=STT_MAX_UPLOAD_MB, stt_extensions=sorted(MEDIA_EXTENSIONS),
+                           stt_keep_source=bool(STT_KEEP_SOURCE))
+    return page, 200, {"Cache-Control": "no-store"}
 
 
 @app.get("/")
 def index():
-    page = render_template("index.html", title=TITLE, max_upload_mb=MAX_UPLOAD_MB, keep_days=KEEP_DAYS)
-    return page, 200, {"Cache-Control": "no-store"}
+    return _page()
+
+
+@app.get("/stt")
+def stt_index():
+    """Dieselbe Seite mit vorgewählter Eingabe „Aufnahme", als Lesezeichen für die Transkription."""
+    if stt_problem():
+        abort(404)
+    return _page("media")
 
 
 @app.get("/api/state")
 def state():
-    jobs = sorted(JOBS.values(), key=lambda j: j.created, reverse=True)
+    """Ohne Parameter die Vorlese-Aufträge (wie bisher), ?kind=stt die Transkriptionen, ?kind=all beide."""
+    kind = request.args.get("kind", "tts")
+    jobs = sorted((j for j in list(JOBS.values()) if kind in ("all", j.kind)),
+                  key=lambda j: j.created, reverse=True)
     info = gpu_info() or {}
     return jsonify(jobs=[j.public() for j in jobs], voices=list_voices(),
                    backend={"state": backend.state(), **info})
@@ -1151,6 +1383,10 @@ def state():
 @app.post("/api/jobs")
 def create_job():
     """Neuer Auftrag aus einer hochgeladenen Datei (Feld file) oder aus eingegebenem Text (Feld text)."""
+    if not ENABLE_TTS:
+        return _problem("Vorlesen ist auf diesem Rechner abgeschaltet (enable_tts = 0).", 403)
+    if (request.content_length or 0) > MAX_UPLOAD_MB * 1024 * 1024:
+        return _too_large(None)
     upload = request.files.get("file")
     text = request.form.get("text", "")
     if upload is not None and upload.filename:
@@ -1178,6 +1414,38 @@ def create_job():
         (job.dir / job.source).write_text(text, encoding="utf-8")
     else:
         upload.save(job.dir / job.source)
+    job.save()
+    JOBS[job.id] = job
+    QUEUE.put(job)
+    return jsonify(job.public()), 201
+
+
+@app.post("/api/stt/jobs")
+def create_stt_job():
+    """Neuer Transkriptions-Auftrag: Feld file (Audio oder Video), dazu model, language, diarize."""
+    problem = stt_problem()
+    if problem:
+        return _problem(f"Transkription ist hier nicht eingerichtet: {problem}.", 503)
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return _problem("Es kam keine Datei an.", 400)
+    name = Path(upload.filename.replace("\\", "/")).name
+    extension = Path(name).suffix.lower()
+    if extension not in MEDIA_EXTENSIONS:
+        return _problem(f"{name}: Dieser Dateityp lässt sich nicht transkribieren.", 415)
+    models = list_stt_models()
+    model = request.form.get("model") or models[0]
+    if model not in models:
+        return _problem(f"Das Modell {model} ist nicht installiert.", 400)
+    language = request.form.get("language", "").strip().lower()
+    if language and not re.fullmatch(r"[a-z]{2,3}", language):
+        return _problem(f"Unbekanntes Sprachkürzel: {language}", 400)
+    diarize = request.form.get("diarize", "1").strip().lower() not in _FALSE
+    job = Job(id=f"{int(time.time() * 1000):x}-{secrets.token_hex(3)}", kind="stt", name=name,
+              source=f"source{extension}", created=time.time(),
+              options={"model": model, "language": language, "diarize": diarize})
+    job.dir.mkdir(parents=True)
+    upload.save(job.dir / job.source)
     job.save()
     JOBS[job.id] = job
     QUEUE.put(job)
@@ -1234,6 +1502,17 @@ def download(job_id):
         abort(404)
     return send_file(path, mimetype="audio/mpeg", as_attachment="dl" in request.args,
                      download_name=job.mp3_name, conditional=True, max_age=0)
+
+
+@app.get("/files/<job_id>/<fmt>")
+def download_transcript(job_id, fmt):
+    """Transkript als txt, srt oder json; mit ?dl als Download."""
+    job = _job_or_404(job_id)
+    path = job.dir / f"transcript.{fmt}"
+    if job.kind != "stt" or fmt not in STT_FORMATS or job.status != "done" or not path.is_file():
+        abort(404)
+    return send_file(path, mimetype=STT_FORMATS[fmt], as_attachment="dl" in request.args,
+                     download_name=job.file_name(fmt, "transkript"), conditional=True, max_age=0)
 
 
 @app.get("/health")
@@ -1315,29 +1594,45 @@ def shutdown(*_):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     print(f"\n{TITLE} wird beendet.", flush=True)
+    stop_stt_worker(grace=5)
     backend.stop(grace=10)
     os._exit(0)
 
 
 def main():
+    if not (ENABLE_TTS or ENABLE_STT):
+        sys.exit("enable_tts und enable_stt sind beide 0: Es gibt nichts zu tun.")
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    VOICES.mkdir(parents=True, exist_ok=True)
     for leftover in DATA.glob("api-*"):  # Zwischendateien von API-Anfragen, falls der Dienst hart beendet wurde
         shutil.rmtree(leftover, ignore_errors=True)
-    ensure_default_voice()
+    if ENABLE_TTS:
+        VOICES.mkdir(parents=True, exist_ok=True)
+        ensure_default_voice()
+    if ENABLE_STT and "TMPDIR" not in os.environ:
+        # waitress und Werkzeug puffern große Uploads in Temp-Dateien. Die gehören auf die Datenplatte:
+        # /tmp ist oft ein tmpfs, dort läge eine 2-GB-Aufnahme im RAM.
+        (DATA / "tmp").mkdir(exist_ok=True)
+        tempfile.tempdir = str(DATA / "tmp")
     load_jobs()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=housekeeping, daemon=True).start()
     atexit.register(backend.stop)
-    print(f"{TITLE}: http://{HOST}:{PORT}  Modell: {MODEL_PATH}", flush=True)
+    atexit.register(stop_stt_worker)
+    print(f"{TITLE}: http://{HOST}:{PORT}  Modell: {MODEL_PATH if ENABLE_TTS else 'aus'}", flush=True)
+    if ENABLE_STT:
+        problem = stt_problem()
+        print("Transkription: " + (f"aus, {problem}" if problem else
+                                   f"{', '.join(list_stt_models())}  Python: {STT_PYTHON}"), flush=True)
     try:
         from waitress import serve
     except ImportError:
         app.run(HOST, PORT, threaded=True)
         return
-    serve(app, host=HOST, port=PORT, threads=HTTP_THREADS)
+    # waitress nimmt sonst höchstens 1 GiB je Request an.
+    serve(app, host=HOST, port=PORT, threads=HTTP_THREADS,
+          max_request_body_size=app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024)
 
 
 if __name__ == "__main__":

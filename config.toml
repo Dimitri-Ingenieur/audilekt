@@ -28,6 +28,10 @@ idle_stop_sec = 600           # und nach so viel Leerlauf beenden, 0 = nie
 start_timeout_sec = 1200
 backend_args = ""             # weitere Flags für sgl-omni serve
 
+# Whisper
+stt_python = "/home/dima/miniconda3/envs/whisper/bin/python"   # `which python` in der aktivierten Whisper-Umgebung
+stt_models_dir = "/home/dima/Soft/Whisper/models"     # der models/-Ordner neben der bisherigen webui.py
+
 # Grafikspeicher, ausgelegt auf 96 GB VRAM
 engine_mem = 0.75             # Anteil des VRAM für die Engine
 max_running = 64              # parallele Requests im Backend
