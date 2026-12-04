@@ -49,6 +49,7 @@ request_timeout_sec = 900
 # Text
 read_tables = true            # DOCX-Tabellen zeilenweise vorlesen
 allow_tags = false            # true = [whisper] usw. an das Modell durchreichen
+speak_abbreviations = true    # "Nr." als "Nummer" vorlesen, "z. B." als "zum Beispiel"
 gap_sentence_ms = 250
 gap_paragraph_ms = 650
 gap_heading_ms = 900
