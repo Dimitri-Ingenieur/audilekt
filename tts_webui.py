@@ -115,6 +115,7 @@ VOICE_TEXT = "We asked over twenty different people, and they all said it was hi
 
 READ_TABLES = _env("TTS_READ_TABLES", 1, int)            # DOCX-Tabellen zeilenweise vorlesen
 ALLOW_TAGS = _env("TTS_ALLOW_TAGS", 0, int)              # 1 = [whisper] usw. an das Modell durchreichen
+SPEAK_ABBREVIATIONS = _env("TTS_SPEAK_ABBREVIATIONS", 1, int)  # "Nr." als "Nummer" vorlesen, siehe _SPOKEN
 GAP_SENTENCE_MS = _env("TTS_GAP_SENTENCE_MS", 250, int)
 GAP_PARAGRAPH_MS = _env("TTS_GAP_PARAGRAPH_MS", 650, int)
 GAP_HEADING_MS = _env("TTS_GAP_HEADING_MS", 900, int)
@@ -125,6 +126,20 @@ LOUDNORM = _env("TTS_LOUDNORM", 1, int)
 
 for _key in sorted(_CONFIG.keys() - _KNOWN_KEYS):
     print(f"config.toml: unbekannter Schlüssel {_key!r} wird ignoriert", flush=True)
+
+# Eine Einstellung, mit der der Dienst nicht arbeiten kann, soll beim Start auffallen und nicht mitten im Auftrag.
+# 0 bei chunk_bytes ergäbe Abschnitte ohne Zeichen, 0 bei concurrency einen Absturz im Auftrag und 0 bei cps eine
+# Division durch null in der Längenschätzung.
+_SETTING_MINIMUMS = (("TTS_PORT", PORT, 1, "port"), ("TTS_MAX_UPLOAD_MB", MAX_UPLOAD_MB, 1, "max_upload_mb"),
+                     ("TTS_HTTP_THREADS", HTTP_THREADS, 1, "http_threads"),
+                     ("TTS_API_MAX_CHARS", API_MAX_CHARS, 1, "api_max_chars"),
+                     ("TTS_CONCURRENCY", CONCURRENCY, 1, "concurrency"),
+                     ("TTS_CHUNK_BYTES", CHUNK_BYTES, 20, "chunk_bytes"),
+                     ("TTS_MAX_DRAWS", MAX_DRAWS, 1, "max_draws"), ("TTS_CPS", CPS, 0.1, "cps"),
+                     ("TTS_REQUEST_TIMEOUT_SEC", REQUEST_TIMEOUT_SEC, 1, "request_timeout_sec"))
+for _name, _value, _minimum, _key in _SETTING_MINIMUMS:
+    if _value < _minimum:
+        sys.exit(f"{_name} ({_key} in config.toml) ist {_value}, mindestens {_minimum} ist nötig.")
 
 SAMPLE_RATE = 44100
 FRAMES_PER_SEC = 21.5        # Codec-Frames je Sekunde, Einheit von max_new_tokens
@@ -151,7 +166,7 @@ class Cancelled(Exception):
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _INLINE = {W + t for t in ("hyperlink", "ins", "moveTo", "smartTag", "sdt", "sdtContent",
                            "fldSimple", "customXml", "dir", "bdo")}
-_HEADING = re.compile(r"(?i)^(heading|berschrift|title|titel|subtitle|untertitel)")
+_HEADING = re.compile(r"(?i)^(heading|überschrift|berschrift|title|titel|subtitle|untertitel)")
 _FALSE = {"0", "false", "off"}
 
 
@@ -265,30 +280,89 @@ _CHAR_MAP = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb
                            "\u00ad": "", "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "",
                            "\u00a0": " ", "\u2009": " ", "\u202f": " "})
 
+# Aussprache: Abkürzungen und Zeichen, die das Modell sonst buchstabenweise oder falsch liest. Nur eindeutige
+# Fälle ohne Grammatikwechsel: "Nr." ist immer "Nummer", "Mio." fehlt dagegen, weil "1 Mio." zu "1 Millionen"
+# würde. Ausschalten mit speak_abbreviations = false.
+_SPOKEN = {"nr.": "Nummer", "abb.": "Abbildung", "anm.": "Anmerkung", "aufl.": "Auflage", "bsp.": "Beispiel",
+           "bspw.": "beispielsweise", "bzw.": "beziehungsweise", "ca.": "circa", "dgl.": "dergleichen",
+           "ebd.": "ebenda", "evtl.": "eventuell", "ggf.": "gegebenenfalls", "hrsg.": "Herausgeber",
+           "inkl.": "inklusive", "usw.": "und so weiter", "vgl.": "vergleiche", "zzgl.": "zuzüglich",
+           "z.b.": "zum Beispiel", "d.h.": "das heißt", "u.a.": "unter anderem", "u.ä.": "und Ähnliches",
+           "o.ä.": "oder Ähnliches", "i.d.r.": "in der Regel", "s.o.": "siehe oben", "s.u.": "siehe unten"}
+
+
+def _spoken_pattern(spoken):
+    """Abkürzungen als Muster, Abstand nach jedem Punkt elastisch: "z. B." und "z.B." treffen beide."""
+    parts = [re.escape(key).replace(r"\.", r"\.\s*").removesuffix(r"\s*")
+             for key in sorted(spoken, key=len, reverse=True)]
+    return re.compile(rf"(?<![^\W\d_])(?:{'|'.join(parts)})(?![^\W\d_])", re.IGNORECASE)
+
+
+_SPOKEN_PATTERN = _spoken_pattern(_SPOKEN)
+# "50 %" und "3,50 €" mit dem Abstand davor, damit nach dem Einsetzen kein doppeltes Leerzeichen bleibt.
+_SPOKEN_SYMBOLS = ((re.compile(r"(?<=\d)\s*%"), " Prozent"), (re.compile(r"(?<=\d)\s*€"), " Euro"),
+                   (re.compile(r"€\s*(?=\d)"), "Euro "))
+
+
+def _speak(match):
+    value = _SPOKEN[re.sub(r"\s+", "", match.group(0)).lower()]
+    before = match.string[:match.start()].rstrip()
+    if not before or before[-1] in ".!?…:;":
+        value = value[:1].upper() + value[1:]
+    return value + " "
+
 
 def clean(text):
     text = unicodedata.normalize("NFC", text).translate(_CHAR_MAP)
     text = re.sub(r"[\x00-\x08\x0e-\x1f]", " ", text)
     text = re.sub(r"<\|.*?\|>", " ", text)
     text = re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", r"\1", text)
+    if SPEAK_ABBREVIATIONS:
+        text = _SPOKEN_PATTERN.sub(_speak, text)
+        for pattern, replacement in _SPOKEN_SYMBOLS:
+            text = pattern.sub(replacement, text)
     if not ALLOW_TAGS:
         text = re.sub(r"\s*\[\d+(?:\s*[,;–-]\s*\d+)*\]", "", text)
         text = text.replace("[", "(").replace("]", ")")
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Ein Punkt, der keinen Satz beendet: Abkürzungen, Initialen und Ketten wie "z. B." oder "i. d. R.".
 _NOT_A_STOP = re.compile(
     r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|cf|al|Fig|Figs|Eq|Eqs|No|Nos|Vol|pp|ca|approx|"
-    r"Inc|Ltd|Co|Ref|Refs|Sec|Ch|Dept|Univ|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
-    r"|e\.g|i\.e|\b[A-Z])\.[\"”’»)]*\s*$")
+    r"Inc|Ltd|Co|Ref|Refs|Sec|Ch|Dept|Univ|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|"
+    r"Nr|Abb|Abs|Abk|Anh|Anm|Art|Aufl|Bd|Bde|Bl|Bsp|bspw|bzw|dgl|ebd|evtl|ff|ggf|Hrsg|Jh|Jhd|Kap|Kl|"
+    r"Mio|Mrd|sog|Std|Tel|Str|usw|vgl|Ziff|zzgl|Hr|Hrn)"
+    r"|(?:\b[A-Za-zÄÖÜäöüß]\.\s*)+"
+    r"|e\.\s?g|i\.\s?e)"
+    r"\.?[\"„“”’»)]*\s*$", re.IGNORECASE)
+
+_MONTHS = {"januar", "jänner", "februar", "märz", "april", "mai", "juni", "juli", "august",
+           "september", "oktober", "november", "dezember"}
+# Nach einer Ordnungszahl ("im 3. Quartal") folgt ein Hauptwort, kein neuer Satz. Andere Großwörter wie
+# "Vgl. Kap. 2. Dort steht es." beginnen dagegen einen neuen Satz.
+_ORDINAL_FOLLOWERS = _MONTHS | {"quartal", "halbjahr", "jahr", "jahres", "auflage", "kapitel", "abschnitt",
+                                "teil", "band", "stock", "stockwerk", "etage", "klasse", "semester", "jahrhundert",
+                                "jahrtausend", "vorsitzende", "vorsitzender", "platz", "liga", "weltkrieg",
+                                "mannschaft", "person", "seite", "zeile", "absatz", "mal"}
+_ORDINAL_END = re.compile(r"\d+\.$")
+
+
+def _keeps_sentence(piece, next_word):
+    """Punkt mitten im Satz statt am Ende: "Am 1. Januar", "im 3. Quartal" und Aufzählungen wie "1. 2."."""
+    if not _ORDINAL_END.search(piece):
+        return False
+    return next_word[:1].isdigit() or next_word.casefold() in _ORDINAL_FOLLOWERS
 
 
 def sentences(text):
     out, start = [], 0
-    for match in re.finditer(r'[.!?…]+["”’»)]*\s+', text):
+    for match in re.finditer(r'[.!?…]+["„“”’»)]*\s+', text):
         piece = text[start:match.end()].strip()
-        following = text[match.end():match.end() + 1]
-        if _NOT_A_STOP.search(piece) or following.islower():
+        rest = text[match.end():]
+        word = re.match(r"\w+", rest)
+        if (_NOT_A_STOP.search(piece) or rest[:1].islower()
+                or _keeps_sentence(piece, word.group(0) if word else "")):
             continue
         out.append(piece)
         start = match.end()
@@ -318,8 +392,19 @@ def _split_long(text, limit):
                 current = candidate
         packed.append(current)
         return [piece for item in packed for piece in _split_long(item, limit)]
-    raw = text.encode("utf-8")
-    return [raw[i:i + limit].decode("utf-8", "ignore") for i in range(0, len(raw), limit)]
+    # Letzter Ausweg ohne Trennstelle: an Zeichengrenzen schneiden. Ein Schnitt mitten in einem UTF-8-Zeichen
+    # würde dieses Zeichen verlieren (decode mit "ignore"), deshalb zählen hier Bytes je Zeichen.
+    pieces, current, size = [], [], 0
+    for char in text:
+        width = len(char.encode("utf-8"))
+        if current and size + width > limit:
+            pieces.append("".join(current))
+            current, size = [], 0
+        current.append(char)
+        size += width
+    if current:
+        pieces.append("".join(current))
+    return pieces
 
 
 def make_chunks(paragraphs):
@@ -338,7 +423,7 @@ def make_chunks(paragraphs):
             pieces.append(current)
         for index, piece in enumerate(pieces):
             last = index == len(pieces) - 1
-            if last and not re.search(r'[.!?…:;]["”’»)]*$', piece):
+            if last and not re.search(r'[.!?…:;]["„“”’»)]*$', piece):
                 piece += "."
             gap = GAP_SENTENCE_MS if not last else GAP_HEADING_MS if kind == "h" else GAP_PARAGRAPH_MS
             chunks.append({"t": piece, "g": gap})
@@ -677,6 +762,7 @@ class Job:
         self.stop = threading.Event()
         self.deleted = False
         self.lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self.states = bytearray()
         self.heights = ""
         self.run_started = 0.0
@@ -701,9 +787,16 @@ class Job:
     def save(self):
         if not self.dir.exists():
             return
-        temp = self.dir / "job.json.tmp"
-        temp.write_text(json.dumps({k: getattr(self, k) for k in self.FIELDS}, ensure_ascii=False), encoding="utf-8")
-        temp.replace(self.dir / "job.json")
+        data = json.dumps({k: getattr(self, k) for k in self.FIELDS}, ensure_ascii=False)
+        # Mehrere Abschnitte schreiben gleichzeitig ihre Warnungen. Ein gemeinsamer Name für die Zwischendatei
+        # ließ dabei einen Schreiber die Datei des anderen wegräumen (FileNotFoundError, der ganze Auftrag fiel aus).
+        with self._save_lock:
+            temp = self.dir / f"job.json.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                temp.write_text(data, encoding="utf-8")
+                temp.replace(self.dir / "job.json")
+            finally:
+                temp.unlink(missing_ok=True)
 
     def set(self, status, detail=""):
         self.status, self.detail = status, detail
