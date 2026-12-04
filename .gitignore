@@ -3,3 +3,4 @@ data/
 voices/
 __pycache__/
 .venv/
+config.toml

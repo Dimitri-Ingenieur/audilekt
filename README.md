@@ -34,6 +34,7 @@ pip install --no-deps -r requirements.txt
 
 hf download fishaudio/drama-3 --local-dir ./drama-3
 
+cp config.example.toml config.toml   # Einstellungen anpassen, v. a. die Whisper-Pfade
 python tts_webui.py
 ```
 
@@ -49,7 +50,8 @@ Drama 3 gehört nicht zu diesem Repository und muss von Hugging Face geladen wer
 audilekt/
 ├── tts_webui.py        Web-Dienst
 ├── templates/          Weboberfläche
-├── config.toml         Einstellungen
+├── config.example.toml Vorlage für die Einstellungen
+├── config.toml         eigene Einstellungen (nicht im Repository)
 ├── requirements.txt    Python-Pakete
 ├── tests/              Rauchtest der API mit Fake-Backend
 ├── drama-3/            Modell von Hugging Face (nicht im Repository)
@@ -144,7 +146,7 @@ Hinweise für Clients:
 
 ## Konfiguration
 
-Alle Einstellungen stehen kommentiert in `config.toml`. Jeder Wert lässt sich per Umgebungsvariable überschreiben, der Name ist der Schlüssel in Großbuchstaben mit Präfix `TTS_`:
+Alle Einstellungen stehen kommentiert in `config.example.toml`. Kopiere sie nach `config.toml` und passe sie dort an (`cp config.example.toml config.toml`), diese Datei bleibt lokal. Ohne `config.toml` gelten die eingebauten Defaults. Jeder Wert lässt sich per Umgebungsvariable überschreiben, der Name ist der Schlüssel in Großbuchstaben mit Präfix `TTS_`:
 
 ```bash
 TTS_CONCURRENCY=64 TTS_PORT=9000 python tts_webui.py

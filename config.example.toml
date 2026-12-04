@@ -1,5 +1,7 @@
 # Audilekt-Konfiguration
 #
+# Vorlage: nach config.toml kopieren und anpassen. config.toml wird nicht eingecheckt.
+#
 # Jeder Wert lässt sich per Umgebungsvariable überschreiben:
 # Schlüssel in Großbuchstaben mit Präfix TTS_, zum Beispiel port -> TTS_PORT.
 # Relative Pfade beziehen sich auf das Projektverzeichnis.
@@ -29,8 +31,8 @@ start_timeout_sec = 1200
 backend_args = ""             # weitere Flags für sgl-omni serve
 
 # Whisper
-stt_python = "/home/dima/miniconda3/envs/whisper/bin/python"   # `which python` in der aktivierten Whisper-Umgebung
-stt_models_dir = "/home/dima/Soft/Whisper/models"     # der models/-Ordner neben der bisherigen webui.py
+stt_python = "/pfad/zu/envs/whisper/bin/python"   # `which python` in der aktivierten Whisper-Umgebung
+stt_models_dir = "/pfad/zu/whisper/models"            # der models/-Ordner neben der bisherigen webui.py
 
 # Grafikspeicher, ausgelegt auf 96 GB VRAM
 engine_mem = 0.75             # Anteil des VRAM für die Engine
