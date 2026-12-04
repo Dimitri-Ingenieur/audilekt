@@ -1523,6 +1523,8 @@ def health():
 
 @app.get("/v1/audio/voices")
 def api_voices():
+    if not ENABLE_TTS:
+        return _problem("Vorlesen ist auf diesem Rechner abgeschaltet (enable_tts = 0).", 403)
     return jsonify(voices=list_voices())
 
 
@@ -1530,6 +1532,8 @@ def api_voices():
 def speech():
     """Kurzer Text, ein WAV. Felder wie CreateSpeechRequest in SGLang-Omni, Qualitätskontrolle wie bei Aufträgen.
     Antwortet erst mit dem fertigen WAV, die erste Anfrage nach Leerlauf wartet, bis das Modell geladen ist."""
+    if not ENABLE_TTS:
+        return _problem("Vorlesen ist auf diesem Rechner abgeschaltet (enable_tts = 0).", 403)
     try:
         spec = speech_spec(request.get_json(force=True, silent=True))
         if spec["references"] and not authorized():
