@@ -53,7 +53,7 @@ audilekt/
 ├── config.example.toml Vorlage für die Einstellungen
 ├── config.toml         eigene Einstellungen (nicht im Repository)
 ├── requirements.txt    Python-Pakete
-├── tests/              Rauchtests mit Fake-Backend und Fake-Whisper
+├── tests/              Rauchtests mit Fake-Backend und Fake-Whisper, Unit-Tests
 ├── drama-3/            Modell von Hugging Face (nicht im Repository)
 ├── voices/             Referenzclips (nicht im Repository)
 └── data/               Aufträge und MP3s (nicht im Repository)
@@ -68,6 +68,12 @@ Mit dem Schalter oben wählst du die Eingabe: **Text** zum Eintippen oder Einfü
 Beim ersten Auftrag lädt das Sprachmodell einige Minuten, nach 10 Minuten Leerlauf wird es wieder beendet. Sind weniger als 85 GB VRAM frei, wartet der Auftrag, bis die GPU frei ist.
 
 Fertige MP3s lassen sich direkt abspielen und herunterladen. Sie bleiben 30 Tage gespeichert.
+
+## Text und Abschnitte
+
+Aus Text und Dokumenten werden Abschnitte von höchstens `chunk_bytes` UTF-8-Bytes, getrennt an Satzgrenzen. Ein Satz wird nur zerteilt, wenn er allein nicht hineinpasst. Deutsche Abkürzungen wie "Nr.", "Abb.", "Vgl." oder "z. B." beenden dabei keinen Satz, und Ordnungszahlen wie "Am 1. Januar" oder "im 3. Quartal" bleiben stehen. Aus DOCX kommen Überschriften (auch `Überschrift 1` und der Gliederungsumriss), Tabellen mit `read_tables`; ausgeblendeter Text wird übersprungen.
+
+Vor dem Vorlesen ersetzt `speak_abbreviations` gängige Abkürzungen und Zeichen durch Wörter: "Nr. 5" wird zu "Nummer 5", "z. B." zu "zum Beispiel", "50 %" zu "50 Prozent" und "3,50 €" zu "3,50 Euro". Ersetzt wird nur, was eindeutig ist: "Mio." bleibt stehen, weil "1 Mio." sonst zu "1 Millionen" würde. Abschalten mit `speak_abbreviations = false` oder `TTS_SPEAK_ABBREVIATIONS=0`.
 
 ## Stimmen
 
@@ -173,6 +179,14 @@ WantedBy=default.target
 systemctl --user daemon-reload
 systemctl --user enable --now audilekt
 loginctl enable-linger "$USER"
+```
+
+## Tests
+
+Die API prüft `tests/api_smoke.sh` ohne GPU gegen ein Fake-Backend. Die Unit-Tests für Textaufbereitung, DOCX-Lesen und die Auftragsdatei brauchen nur Flask:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ## Fehlersuche
